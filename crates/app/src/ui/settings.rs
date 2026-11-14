@@ -1,4 +1,5 @@
 use dioxus::prelude::*;
+use larder_application::ports::Probe;
 use larder_application::{RecipeProvider, Session};
 use larder_domain::{Diet, DietProfile};
 
@@ -141,25 +142,48 @@ fn Household() -> Element {
     }
 }
 
+/// A certificate fingerprint in groups of four, as the server prints it.
+fn grouped(fingerprint: &str) -> String {
+    fingerprint
+        .as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A sign-in waiting for the user to confirm the server's certificate.
+#[derive(Clone, PartialEq)]
+struct Unconfirmed {
+    url: String,
+    fingerprint: String,
+    register: bool,
+}
+
 #[component]
 fn SignIn() -> Element {
-    let mut url = use_signal(|| "http://".to_string());
+    let mut url = use_signal(|| "https://".to_string());
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);
     let mut busy = use_signal(|| false);
+    let mut unconfirmed = use_signal(|| None::<Unconfirmed>);
 
-    let mut submit = move |register: bool| {
-        if busy() {
-            return;
-        }
+    let mut sign_in = move |url: String, fingerprint: Option<String>, register: bool| {
         busy.set(true);
         spawn(async move {
             match svc()
                 .sync
-                .sign_in(&url(), &username(), &password(), register)
+                .sign_in(
+                    &url,
+                    fingerprint.as_deref(),
+                    &username(),
+                    &password(),
+                    register,
+                )
                 .await
             {
                 Ok(_) => {
+                    password.set(String::new());
                     changed();
                     sync_in_background(true);
                 }
@@ -169,12 +193,65 @@ fn SignIn() -> Element {
         });
     };
 
+    // First look at the certificate; nothing secret is sent until the user
+    // has confirmed it (or a public authority vouches for it).
+    let mut submit = move |register: bool| {
+        if busy() {
+            return;
+        }
+        busy.set(true);
+        spawn(async move {
+            match svc().sync.probe(&url()).await {
+                Ok((url, Probe::Trusted)) => sign_in(url, None, register),
+                Ok((url, Probe::Unverified { fingerprint })) => {
+                    unconfirmed.set(Some(Unconfirmed {
+                        url,
+                        fingerprint,
+                        register,
+                    }));
+                    busy.set(false);
+                }
+                Err(e) => {
+                    notice(e.to_string());
+                    busy.set(false);
+                }
+            }
+        });
+    };
+
+    if let Some(pending) = unconfirmed() {
+        let shown = grouped(&pending.fingerprint);
+        return rsx! {
+            h3 { "Check the server's certificate" }
+            p { "This is the first connection to " strong { "{pending.url}" } ". Its certificate fingerprint is:" }
+            p { code { class: "fingerprint", "{shown}" } }
+            p { class: "hint",
+                "Compare it with the line \"certificate fingerprint\" that the server prints when it starts (or run "
+                code { "larder-server fingerprint" }
+                "). Continue only if every group matches: otherwise someone may be intercepting the connection."
+            }
+            div { class: "actions",
+                button {
+                    class: "primary",
+                    disabled: busy(),
+                    onclick: move |_| {
+                        let pending = pending.clone();
+                        unconfirmed.set(None);
+                        sign_in(pending.url, Some(pending.fingerprint), pending.register);
+                    },
+                    "Trust and continue"
+                }
+                button { class: "ghost", onclick: move |_| unconfirmed.set(None), "Cancel" }
+            }
+        };
+    }
+
     rsx! {
         p { class: "hint", "Share the pantry, shopping list and saved recipes with the people you live with, through your own Larder server." }
         label { "Server address"
             input {
                 value: "{url}",
-                placeholder: "http://192.168.1.10:8080",
+                placeholder: "https://192.168.1.10:8080",
                 oninput: move |e| url.set(e.value()),
             }
         }
@@ -202,6 +279,14 @@ fn Connected(session: Session) -> Element {
 
     rsx! {
         p { "Signed in as " strong { "{session.username}" } " on {session.server_url}" }
+        match &session.server_fingerprint {
+            Some(pin) => rsx! {
+                p { class: "hint", "Certificate fingerprint: " code { class: "fingerprint", {grouped(pin)} } }
+            },
+            None => rsx! {
+                p { class: "hint", "Certificate issued by a public authority." }
+            },
+        }
         match &session.household {
             Some(name) => rsx! {
                 p { "Household: " strong { "{name}" } }
@@ -260,9 +345,22 @@ fn Connected(session: Session) -> Element {
             button {
                 class: "ghost danger-text",
                 onclick: move |_| {
-                    run(svc().sync.sign_out());
+                    spawn(async move {
+                        run(svc().sync.sign_out().await);
+                    });
                 },
                 "Sign out"
+            }
+            button {
+                class: "ghost danger-text",
+                onclick: move |_| {
+                    spawn(async move {
+                        if run(svc().sync.sign_out_everywhere().await).is_some() {
+                            notice("Signed out on every device");
+                        }
+                    });
+                },
+                "Sign out all devices"
             }
         }
     }

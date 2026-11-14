@@ -20,13 +20,15 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       # --no-default-features builds the UI without a renderer, so CI needs
-      # no WebView system libraries.
+      # no WebView system libraries. SQLCipher and its OpenSSL cipher code
+      # are compiled from source (needs perl, which the runner has).
       - name: Clippy
         run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
       - name: Test
         run: cargo test --workspace --no-default-features
 
-  # Lints the Android-only code (JNI bridge to the Kotlin reminders plugin).
+  # Lints the Android-only code (JNI bridge to the Kotlin plugin), and
+  # cross-compiles SQLCipher and OpenSSL for the phone.
   # Building the APK itself needs dioxus-cli and Gradle and is done locally.
   android:
     runs-on: ubuntu-latest
@@ -42,5 +44,8 @@ jobs:
           NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android28-clang"
           export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
+          # OpenSSL's build looks for the NDK tools on PATH.
+          export PATH="$NDK_BIN:$PATH"
           cargo clippy -p larder --no-default-features --features mobile \
             --target aarch64-linux-android -- -D warnings

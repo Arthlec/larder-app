@@ -15,14 +15,34 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 futures = { version = "0.3", default-features = false, features = ["std"] }
-# bundled: SQLite is compiled in, so the same code runs on Android and iOS.
-rusqlite = { version = "0.42", features = ["bundled"] }
-# rustls with bundled roots: no OpenSSL to cross-compile for mobile.
+# SQLCipher (SQLite with encryption) is compiled in, with its own copy of
+# OpenSSL's cipher code, so the same code runs on Android, iOS and desktop
+# without a system library.
+rusqlite = { version = "0.41.1", features = ["bundled-sqlcipher-vendored-openssl"] }
+# rustls with bundled roots: no platform certificate store to reach
+# through JNI on Android.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# The same rustls as reqwest's, for the verifier that pins the household
+# server's certificate. ring, as reqwest uses.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+webpki-roots = "1"
+sha2 = "0.10"
+getrandom = "0.2"
+tokio = { workspace = true, features = ["net", "time"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 notify-rust = "4"
 
+# The OS keychain holds the database key: Secret Service (GNOME Keyring,
+# KWallet) on Linux, Keychain on macOS, Credential Manager on Windows.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["async-secret-service", "tokio", "crypto-rust"] }
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+
 [dev-dependencies]
-tokio.workspace = true
 wiremock = "0.6"
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }

@@ -149,6 +149,7 @@ select {
 .ingredients { padding-left: 20px; margin: 8px 0; }
 .instructions { white-space: pre-wrap; overflow-wrap: anywhere; }
 code { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; font-size: 1.05rem; letter-spacing: 0.08em; }
+code.fingerprint { display: inline-block; font-size: 0.95rem; letter-spacing: 0.04em; word-spacing: 0.3em; line-height: 1.7; overflow-wrap: anywhere; }
 .tabs {
   position: fixed;
   left: 0; right: 0; bottom: 0;

@@ -15,14 +15,14 @@ mod migrations;
 mod sync;
 
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use larder_application::error::{AppError, AppResult};
 use larder_application::ports::{Repository, SettingsRepository};
 use larder_application::settings::Settings;
 use larder_domain::Id;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 pub(crate) use entities::Stored;
 pub use sync::SqliteSyncStore;
@@ -37,6 +37,25 @@ fn system_now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+enum OpenError {
+    /// Wrong key, or not an encrypted Larder database.
+    Unreadable,
+    Failed(AppError),
+}
+use OpenError::{Failed, Unreadable};
+
+/// Only the owner may read the file. Defence in depth: it is encrypted, and
+/// on Android the app's directory is private anyway.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// One SQLite connection shared by all repositories.
 #[derive(Clone)]
 pub struct Database {
@@ -44,12 +63,105 @@ pub struct Database {
     now_ms: NowMs,
 }
 
-impl Database {
-    pub fn open(path: &Path) -> AppResult<Self> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(storage)?;
+/// The 256-bit key the database file is encrypted with (SQLCipher, raw
+/// key: no password derivation, since the key is already random).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DatabaseKey([u8; 32]);
+
+impl DatabaseKey {
+    pub fn generate() -> AppResult<Self> {
+        let mut bytes = [0u8; 32];
+        getrandom::getrandom(&mut bytes).map_err(storage)?;
+        Ok(Self(bytes))
+    }
+
+    pub fn to_hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn from_hex(hex: &str) -> AppResult<Self> {
+        let hex = hex.trim();
+        let invalid = || AppError::Storage("the stored database key is malformed".into());
+        if hex.len() != 64 || !hex.is_ascii() {
+            return Err(invalid());
         }
-        Self::init(Connection::open(path).map_err(storage)?)
+        let mut bytes = [0u8; 32];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| invalid())?;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+impl std::fmt::Debug for DatabaseKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never in logs.
+        f.write_str("DatabaseKey(..)")
+    }
+}
+
+/// What [`Database::open_or_set_aside`] had to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opened {
+    /// The existing file (or a new one) opened with the key.
+    Normally,
+    /// The file could not be read with this key (an old unencrypted file, a
+    /// file copied from another device, a lost key). It was renamed to this
+    /// path and an empty database created.
+    SetAside(PathBuf),
+}
+
+impl Database {
+    /// Opens (creating if needed) the encrypted database file.
+    pub fn open(path: &Path, key: &DatabaseKey) -> AppResult<Self> {
+        match Self::try_open(path, key) {
+            Ok(db) => Ok(db),
+            Err(Unreadable) => Err(AppError::Storage(
+                "the database cannot be read with this key".into(),
+            )),
+            Err(Failed(e)) => Err(e),
+        }
+    }
+
+    /// Like [`Self::open`], but a file the key cannot read is set aside and
+    /// replaced by an empty database, so the app still starts. Its data comes
+    /// back from the household server after signing in again.
+    pub fn open_or_set_aside(path: &Path, key: &DatabaseKey) -> AppResult<(Self, Opened)> {
+        match Self::try_open(path, key) {
+            Ok(db) => Ok((db, Opened::Normally)),
+            Err(Failed(e)) => Err(e),
+            Err(Unreadable) => {
+                let aside = path.with_extension("db.unreadable");
+                std::fs::rename(path, &aside).map_err(storage)?;
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    let mut extra = path.as_os_str().to_owned();
+                    extra.push(suffix);
+                    let _ = std::fs::remove_file(PathBuf::from(extra));
+                }
+                let db = Self::open(path, key)?;
+                Ok((db, Opened::SetAside(aside)))
+            }
+        }
+    }
+
+    fn try_open(path: &Path, key: &DatabaseKey) -> Result<Self, OpenError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Failed(storage(e)))?;
+        }
+        let conn = Connection::open(path).map_err(|e| Failed(storage(e)))?;
+        // Must be the first statement on the connection.
+        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
+            .map_err(|e| Failed(storage(e)))?;
+        // The key is only checked when the file is first read.
+        match conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())) {
+            Ok(()) => {}
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::NotADatabase => {
+                return Err(Unreadable);
+            }
+            Err(e) => return Err(Failed(storage(e))),
+        }
+        restrict_to_owner(path);
+        Self::init(conn).map_err(Failed)
     }
 
     pub fn in_memory() -> AppResult<Self> {

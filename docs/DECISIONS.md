@@ -16,11 +16,15 @@ Each choice, why it was made, and what was rejected.
 
 **Pragmatic exception.** Domain entities derive `serde` traits. Strictly, serialisation is an outer concern; keeping it out would mean a mirror DTO for every entity plus mapping code, for no behavioural gain.
 
-## 3. SQLite on the device, through `rusqlite` (bundled)
+## 3. SQLite on the device, encrypted with SQLCipher, through `rusqlite`
 
-**Why.** Embedded, no setup, one file, transactional. The `bundled` feature compiles SQLite into the app, so the same code runs on Android, iOS and desktop without relying on a system library. The data is relational: recipes have ordered ingredients, and synced tables need per-row bookkeeping.
+**Why SQLite.** Embedded, no setup, one file, transactional. The data is relational: recipes have ordered ingredients, and synced tables need per-row bookkeeping.
 
-**Rejected.** Key-value stores such as `sled` or `redb` (no relations, no ad-hoc queries); `sqlx` on the device (async machinery with nothing to gain for a local file).
+**Why encrypted.** The file holds the household's data, the session token for the server and the user's Spoonacular key. Android keeps an app's files private, but a rooted phone, a forensic copy or a backup can still read them. With SQLCipher the file is AES-256 encrypted page by page, and its key is kept elsewhere (decision 16).
+
+`rusqlite` with `bundled-sqlcipher-vendored-openssl` compiles SQLCipher and the OpenSSL cipher code it relies on into the app, so the same code runs on Android, iOS and desktop without a system library. That is the one place OpenSSL is used; network traffic stays on rustls (decision 11).
+
+**Rejected.** Key-value stores such as `sled` or `redb` (no relations, no ad-hoc queries); `sqlx` on the device (async machinery with nothing to gain for a local file); encrypting only the sensitive columns (the token, the API key) instead of the whole file: less to build, but what is in a household's fridge is personal too.
 
 ## 4. Online recipes are fetched by the phone, not the server
 
@@ -83,7 +87,7 @@ WorkManager is pinned to 2.9.x because dx builds against Android SDK 34 and Work
 
 ## 11. `reqwest` 0.12 with rustls
 
-rustls avoids cross-compiling OpenSSL for Android, and version 0.12 bundles its own root certificates, which avoids depending on the platform certificate store through JNI.
+rustls (with the ring cryptography) avoids cross-compiling OpenSSL's TLS for Android, and the public root certificates are bundled (`webpki-roots`), which avoids reaching the platform certificate store through JNI. Requests to the household server use a rustls configuration of the app's own (`use_preconfigured_tls`) to pin the server's certificate (decision 15). Every client is HTTPS-only.
 
 ## 12. English only, for now
 
@@ -96,3 +100,30 @@ Python was a stated preference "where relevant". Once the server moved to Rust i
 ## 14. MIT license
 
 Chosen by the project owner.
+
+## 15. HTTPS to the household server, with the certificate pinned
+
+The server only speaks HTTPS and, having no domain name on a home network, uses a certificate it made itself. No public authority can vouch for that certificate, so the app asks the user instead, once:
+
+1. On **Sign in**, the app first opens a TLS connection only to read the certificate, and closes it before sending anything.
+2. If a public authority vouches for it (a server behind a real domain), sign-in goes ahead. Otherwise the app shows its SHA-256 fingerprint and asks the user to compare it with the one the server prints at start-up.
+3. Once confirmed, the fingerprint is stored with the session. From then on the app accepts exactly that certificate from the server, and nothing else, not even a certificate a public authority vouches for. The TLS handshake is still verified against the pinned certificate's key, so only the server holding it can answer.
+
+A changed certificate is reported as such ("someone may be intercepting the connection") rather than as a network error. `http://` addresses are refused before anything is sent.
+
+**Cost.** The protection rests on the first comparison: if someone intercepted the very first connection and the user did not compare the fingerprint, the app would pin the attacker's certificate. The fingerprint is shown in groups of four to make the comparison practical.
+
+**Rejected.** Trusting any certificate (encryption without authentication: anyone on the Wi-Fi could stand in the middle). Asking users to install a private certificate authority on their phones (more steps, and Android apps do not trust user-installed authorities by default).
+
+## 16. Where the database key lives
+
+The 256-bit database key is random and is never derived from a password: the user is not asked for anything.
+
+- **Android**: the key is stored encrypted (AES-256-GCM) in the app's private preferences, with a key that lives in the Android Keystore and cannot be extracted from the phone (in secure hardware where the phone has it). Code in Kotlin (`LarderKeys`), next to the reminders plugin. A copy of the app's files is useless on another device.
+- **Desktop**: the operating system's keychain (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows). Without a keychain (a Linux session without GNOME Keyring or KWallet), a key file `~/.config/larder/db.key` readable only by the user, outside the data directory, with a warning. `LARDER_KEY_FILE` forces a key file.
+
+Backups are turned off in the Android manifest (`allowBackup="false"`), so the files do not go to cloud or `adb` backups at all.
+
+**If the key is lost** (data restored on another phone, Keystore reset, a database from before encryption), the unreadable file is renamed `larder.db.unreadable`, the app starts empty and says so. Anything shared with the household comes back by signing in again; what was only on this device is lost.
+
+**Rejected.** A password typed at each start (safer against someone holding the unlocked phone, but nobody wants that for a shopping list); the key in the same directory as the database on Android (would protect nothing).

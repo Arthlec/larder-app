@@ -112,12 +112,57 @@ pub struct PullResult {
     pub cursor: i64,
 }
 
+/// Where the server is and which certificate to expect from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerAddress {
+    /// `https://host:port`, without a trailing slash.
+    pub url: String,
+    /// Pinned SHA-256 of the certificate, lowercase hex. `None` to require a
+    /// certificate from a public authority instead.
+    pub fingerprint: Option<String>,
+}
+
+impl ServerAddress {
+    pub fn of(session: &Session) -> Self {
+        Self {
+            url: session.server_url.clone(),
+            fingerprint: session.server_fingerprint.clone(),
+        }
+    }
+}
+
+/// What the first look at a server's certificate found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// A public certificate authority vouches for it: nothing to confirm.
+    Trusted,
+    /// Self-signed (or otherwise unknown): the user must compare this
+    /// fingerprint (SHA-256, lowercase hex) with the one the server shows.
+    Unverified { fingerprint: String },
+}
+
 /// The household sync server.
 #[async_trait]
 pub trait ServerGateway: Send + Sync {
-    /// Both return an access token.
-    async fn register(&self, url: &str, username: &str, password: &str) -> AppResult<String>;
-    async fn login(&self, url: &str, username: &str, password: &str) -> AppResult<String>;
+    /// Looks at the server's certificate without sending anything.
+    async fn probe(&self, url: &str) -> AppResult<Probe>;
+    /// Both return a session token.
+    async fn register(
+        &self,
+        server: &ServerAddress,
+        username: &str,
+        password: &str,
+    ) -> AppResult<String>;
+    async fn login(
+        &self,
+        server: &ServerAddress,
+        username: &str,
+        password: &str,
+    ) -> AppResult<String>;
+    /// Ends this session on the server.
+    async fn logout(&self, session: &Session) -> AppResult<()>;
+    /// Ends every session of the account, on every device.
+    async fn logout_all(&self, session: &Session) -> AppResult<()>;
     async fn household(&self, session: &Session) -> AppResult<Option<Household>>;
     async fn create_household(&self, session: &Session, name: &str) -> AppResult<Household>;
     async fn join_household(&self, session: &Session, invite_code: &str) -> AppResult<Household>;

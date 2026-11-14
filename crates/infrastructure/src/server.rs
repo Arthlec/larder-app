@@ -3,29 +3,91 @@
 use async_trait::async_trait;
 use larder_api_types as api;
 use larder_application::error::{AppError, AppResult};
-use larder_application::ports::{EntityKind, Household, PullResult, ServerGateway, SyncRecord};
+use larder_application::ports::{
+    EntityKind, Household, Probe, PullResult, ServerAddress, ServerGateway, SyncRecord,
+};
 use larder_application::settings::Session;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::http::{client, network};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
 
+use crate::http::network;
+use crate::tls;
+
+/// Talks to the household server over HTTPS only, checking its certificate
+/// against the session's pinned fingerprint (see [`crate::tls`]).
 pub struct HttpServerGateway {
-    client: reqwest::Client,
+    /// One client per pinned fingerprint (`None`: public authorities).
+    clients: Mutex<HashMap<Option<String>, reqwest::Client>>,
+    /// Tests talk to a plain-HTTP mock server.
+    #[cfg(test)]
+    plain_http: bool,
 }
 
 impl HttpServerGateway {
     pub fn new() -> Self {
-        Self { client: client() }
+        Self {
+            clients: Mutex::default(),
+            #[cfg(test)]
+            plain_http: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn plain_http_for_tests() -> Self {
+        Self {
+            clients: Mutex::default(),
+            plain_http: true,
+        }
+    }
+
+    fn client(&self, pin: Option<&str>) -> AppResult<reqwest::Client> {
+        let key = pin.map(str::to_string);
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = clients.get(&key) {
+            return Ok(client.clone());
+        }
+        let builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .user_agent(concat!("larder/", env!("CARGO_PKG_VERSION")));
+        #[cfg(test)]
+        let builder = if self.plain_http {
+            builder
+        } else {
+            builder
+                .https_only(true)
+                .use_preconfigured_tls(tls::client_config(pin))
+        };
+        #[cfg(not(test))]
+        let builder = builder
+            .https_only(true)
+            .use_preconfigured_tls(tls::client_config(pin));
+        let client = builder
+            .build()
+            .map_err(|e| AppError::Network(e.to_string()))?;
+        clients.insert(key, client.clone());
+        Ok(client)
+    }
+
+    fn for_session(&self, session: &Session) -> AppResult<reqwest::Client> {
+        self.client(session.server_fingerprint.as_deref())
     }
 
     async fn send<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> AppResult<T> {
-        let response = request.send().await.map_err(network)?;
+        let response = self.respond(request).await?;
+        response.json().await.map_err(failure)
+    }
+
+    /// The response if successful; the server's explanation otherwise.
+    async fn respond(&self, request: reqwest::RequestBuilder) -> AppResult<reqwest::Response> {
+        let response = request.send().await.map_err(failure)?;
         let status = response.status();
         if status.is_success() {
-            return response.json().await.map_err(network);
+            return Ok(response);
         }
-        // The server explains errors in an ErrorResponse body.
         let message = response
             .json::<api::ErrorResponse>()
             .await
@@ -33,22 +95,38 @@ impl HttpServerGateway {
             .unwrap_or_else(|_| format!("server answered with status {}", status.as_u16()));
         Err(match status.as_u16() {
             401 | 403 => AppError::Unauthorized(message),
+            429 => AppError::TooManyAttempts(message),
             _ => AppError::Remote(message),
         })
     }
 
     async fn post<B: Serialize, T: DeserializeOwned>(
         &self,
+        client: reqwest::Client,
         url: String,
         token: Option<&str>,
         body: &B,
     ) -> AppResult<T> {
-        let mut request = self.client.post(url).json(body);
+        let mut request = client.post(url).json(body);
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
         self.send(request).await
     }
+
+    async fn post_empty(&self, session: &Session, route: &str) -> AppResult<()> {
+        let request = self
+            .for_session(session)?
+            .post(format!("{}{route}", session.server_url))
+            .bearer_auth(&session.token);
+        self.respond(request).await.map(|_| ())
+    }
+}
+
+/// A failed request: certificate problems are told apart from an
+/// unreachable server.
+fn failure(e: reqwest::Error) -> AppError {
+    tls::classify(&e).unwrap_or_else(|| network(e))
 }
 
 impl Default for HttpServerGateway {
@@ -82,30 +160,55 @@ fn household(dto: api::HouseholdDto) -> Household {
 
 #[async_trait]
 impl ServerGateway for HttpServerGateway {
-    async fn register(&self, url: &str, username: &str, password: &str) -> AppResult<String> {
+    async fn probe(&self, url: &str) -> AppResult<Probe> {
+        tls::probe(url).await
+    }
+
+    async fn register(
+        &self,
+        server: &ServerAddress,
+        username: &str,
+        password: &str,
+    ) -> AppResult<String> {
         let body = api::Credentials {
             username: username.into(),
             password: password.into(),
         };
+        let client = self.client(server.fingerprint.as_deref())?;
         let response: api::TokenResponse = self
-            .post(format!("{url}/auth/register"), None, &body)
+            .post(client, format!("{}/auth/register", server.url), None, &body)
             .await?;
         Ok(response.token)
     }
 
-    async fn login(&self, url: &str, username: &str, password: &str) -> AppResult<String> {
+    async fn login(
+        &self,
+        server: &ServerAddress,
+        username: &str,
+        password: &str,
+    ) -> AppResult<String> {
         let body = api::Credentials {
             username: username.into(),
             password: password.into(),
         };
-        let response: api::TokenResponse =
-            self.post(format!("{url}/auth/login"), None, &body).await?;
+        let client = self.client(server.fingerprint.as_deref())?;
+        let response: api::TokenResponse = self
+            .post(client, format!("{}/auth/login", server.url), None, &body)
+            .await?;
         Ok(response.token)
+    }
+
+    async fn logout(&self, session: &Session) -> AppResult<()> {
+        self.post_empty(session, "/auth/logout").await
+    }
+
+    async fn logout_all(&self, session: &Session) -> AppResult<()> {
+        self.post_empty(session, "/auth/logout-all").await
     }
 
     async fn household(&self, session: &Session) -> AppResult<Option<Household>> {
         let request = self
-            .client
+            .for_session(session)?
             .get(format!("{}/me", session.server_url))
             .bearer_auth(&session.token);
         let me: api::MeResponse = self.send(request).await?;
@@ -115,6 +218,7 @@ impl ServerGateway for HttpServerGateway {
     async fn create_household(&self, session: &Session, name: &str) -> AppResult<Household> {
         let body = api::CreateHousehold { name: name.into() };
         self.post(
+            self.for_session(session)?,
             format!("{}/households", session.server_url),
             Some(&session.token),
             &body,
@@ -128,6 +232,7 @@ impl ServerGateway for HttpServerGateway {
             invite_code: invite_code.into(),
         };
         self.post(
+            self.for_session(session)?,
             format!("{}/households/join", session.server_url),
             Some(&session.token),
             &body,
@@ -151,6 +256,7 @@ impl ServerGateway for HttpServerGateway {
         };
         let _: api::PushResponse = self
             .post(
+                self.for_session(session)?,
                 format!("{}/sync/push", session.server_url),
                 Some(&session.token),
                 &body,
@@ -161,7 +267,7 @@ impl ServerGateway for HttpServerGateway {
 
     async fn pull(&self, session: &Session, cursor: i64) -> AppResult<PullResult> {
         let request = self
-            .client
+            .for_session(session)?
             .get(format!("{}/sync/pull", session.server_url))
             .query(&[("cursor", cursor)])
             .bearer_auth(&session.token);
@@ -192,11 +298,67 @@ mod tests {
     fn session(server: &MockServer) -> Session {
         Session {
             server_url: server.uri(),
+            server_fingerprint: None,
             username: "ana".into(),
             token: "tok".into(),
             household: None,
             invite_code: None,
         }
+    }
+
+    fn address(server: &MockServer) -> ServerAddress {
+        ServerAddress {
+            url: server.uri(),
+            fingerprint: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn too_many_attempts_is_its_own_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/login"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(
+                serde_json::json!({"error": "too many attempts, try again in 1 minute(s)"}),
+            ))
+            .mount(&server)
+            .await;
+        let err = HttpServerGateway::plain_http_for_tests()
+            .login(&address(&server), "ana", "bad")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppError::TooManyAttempts("too many attempts, try again in 1 minute(s)".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_routes_send_the_token() {
+        let server = MockServer::start().await;
+        for route in ["/auth/logout", "/auth/logout-all"] {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .and(header("authorization", "Bearer tok"))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let gateway = HttpServerGateway::plain_http_for_tests();
+        gateway.logout(&session(&server)).await.unwrap();
+        gateway.logout_all(&session(&server)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_real_client_refuses_plain_http() {
+        let server = MockServer::start().await;
+        let err = HttpServerGateway::new()
+            .login(&address(&server), "ana", "pw")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Network(_)), "{err:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -213,13 +375,16 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let gateway = HttpServerGateway::new();
+        let gateway = HttpServerGateway::plain_http_for_tests();
         assert_eq!(
-            gateway.register(&server.uri(), "ana", "pw").await.unwrap(),
+            gateway
+                .register(&address(&server), "ana", "pw")
+                .await
+                .unwrap(),
             "/auth/register"
         );
         assert_eq!(
-            gateway.login(&server.uri(), "ana", "pw").await.unwrap(),
+            gateway.login(&address(&server), "ana", "pw").await.unwrap(),
             "/auth/login"
         );
     }
@@ -235,8 +400,8 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let err = HttpServerGateway::new()
-            .login(&server.uri(), "ana", "bad")
+        let err = HttpServerGateway::plain_http_for_tests()
+            .login(&address(&server), "ana", "bad")
             .await
             .unwrap_err();
         assert_eq!(
@@ -253,7 +418,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
-        let err = HttpServerGateway::new()
+        let err = HttpServerGateway::plain_http_for_tests()
             .join_household(&session(&server), "X")
             .await
             .unwrap_err();
@@ -265,8 +430,15 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_server_is_a_network_error() {
-        let err = HttpServerGateway::new()
-            .login("http://127.0.0.1:1", "ana", "pw")
+        let err = HttpServerGateway::plain_http_for_tests()
+            .login(
+                &ServerAddress {
+                    url: "http://127.0.0.1:1".into(),
+                    fingerprint: None,
+                },
+                "ana",
+                "pw",
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Network(_)));
@@ -284,7 +456,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let found = HttpServerGateway::new()
+        let found = HttpServerGateway::plain_http_for_tests()
             .household(&session(&server))
             .await
             .unwrap();
@@ -321,7 +493,7 @@ mod tests {
             deleted: true,
             payload: String::new(),
         };
-        HttpServerGateway::new()
+        HttpServerGateway::plain_http_for_tests()
             .push(&session(&server), &[record])
             .await
             .unwrap();
@@ -341,7 +513,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let page = HttpServerGateway::new()
+        let page = HttpServerGateway::plain_http_for_tests()
             .pull(&session(&server), 5)
             .await
             .unwrap();

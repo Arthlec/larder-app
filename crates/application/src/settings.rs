@@ -20,6 +20,9 @@ pub enum RecipeProvider {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub server_url: String,
+    /// SHA-256 of the server's certificate, lowercase hex, confirmed by the
+    /// user. `None` when a public certificate authority vouches for it.
+    pub server_fingerprint: Option<String>,
     pub username: String,
     pub token: String,
     #[serde(default)]

@@ -7,7 +7,8 @@ use larder_application::{
     PantryService, RecipeService, ReminderService, SettingsService, ShoppingService, SyncService,
 };
 use larder_domain::IngredientCatalogue;
-use larder_infrastructure::{Database, HttpServerGateway, ProviderSelector, SystemClock};
+use larder_infrastructure::db_key::DatabaseKeyStore;
+use larder_infrastructure::{Database, HttpServerGateway, Opened, ProviderSelector, SystemClock};
 
 /// Every use case, wired to its adapters.
 pub struct Services {
@@ -17,11 +18,22 @@ pub struct Services {
     pub recipes: RecipeService,
     pub reminders: ReminderService,
     pub sync: SyncService,
+    /// Something to tell the user once the UI is up.
+    pub startup_notice: Option<String>,
 }
 
 impl Services {
     pub fn build() -> AppResult<Self> {
-        let db = Database::open(&data_dir().join("larder.db"))?;
+        let key = key_store().load_or_create()?;
+        let (db, opened) = Database::open_or_set_aside(&data_dir().join("larder.db"), &key)?;
+        let startup_notice = match opened {
+            Opened::Normally => None,
+            Opened::SetAside(_) => Some(
+                "The saved data could not be read on this device and was set aside. \
+                 Sign in to your household server again to get the shared data back."
+                    .to_string(),
+            ),
+        };
         let clock = Arc::new(SystemClock);
         let catalogue = Arc::new(IngredientCatalogue::bundled());
         let pantry_repo = Arc::new(db.pantry());
@@ -57,7 +69,20 @@ impl Services {
                 settings_repo,
             ),
             pantry,
+            startup_notice,
         })
+    }
+}
+
+/// Where the database key is kept: the Android Keystore, or the OS keychain.
+fn key_store() -> Box<dyn DatabaseKeyStore> {
+    #[cfg(target_os = "android")]
+    {
+        Box::new(crate::android::AndroidKeyStore)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        larder_infrastructure::db_key::default_key_store()
     }
 }
 

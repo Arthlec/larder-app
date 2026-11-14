@@ -2,4 +2,8 @@
 <!-- Merged into the app's manifest. WorkManager adds its own entries. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- No cloud or adb backup of the app's files: they hold the household's
+         data and the session token. (A copy would be unreadable anyway: the
+         database key's own key stays in this phone's Keystore.) -->
+    <application android:allowBackup="false" />
 </manifest>

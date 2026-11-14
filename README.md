@@ -15,13 +15,15 @@ This is the app. Household sharing needs the companion server, [`larder-server`]
 - **Dish suggestions**, in two groups: *Ready to cook* (you have everything) then *Missing a few ingredients* (with the list, and a button to add them to the shopping list). Dishes that use food about to expire come first.
 - **Online and offline recipes.** Suggestions mix online recipes with the ones stored on your device. Every recipe carries a badge: `Online`, `Offline · My recipe` or `Offline · Favourite`. You can write your own recipes and save online ones as favourites; both work without internet.
 - **Household sync.** Pantry, shopping list, your recipes and favourites are shared with the people you live with through your own server. The diet stays personal to each device.
+- **Private by default.** Data on the phone is stored encrypted (SQLCipher, key in the Android Keystore or the computer's keychain) and is excluded from backups. The connection to your server is HTTPS only; the first time, you check the server's certificate fingerprint, and from then on the app refuses any other certificate.
 
 ## Status
 
 | Part | State |
 |---|---|
-| Domain, use cases, storage, recipe providers, sync client | Done, covered by 174 automated tests |
-| Sync against a real server | Verified end to end with two simulated devices |
+| Domain, use cases, storage, recipe providers, sync client | Done, covered by 198 automated tests |
+| Sync against a real server | Verified end to end with two simulated devices, over HTTPS with the certificate pinned: wrong and missing pins are refused, sign-out ends the session on the server |
+| Database encryption | Verified on desktop: the file has no readable header or content, a wrong key is refused, an unreadable file is set aside. On Android, the Keystore code builds but **has never run** (see the checklist under [Android](#android)) |
 | TheMealDB provider | Verified against the live API |
 | Spoonacular provider | Written from the API documentation, tested with hand-written responses only: not yet tried with a real key |
 | UI on desktop | Runs. Every screen was checked visually with demo data; buttons and forms have not been clicked through yet |
@@ -55,8 +57,9 @@ cargo test --workspace --no-default-features
 # Live TheMealDB search
 cargo test -p larder-infrastructure -- --ignored live
 
-# Two devices syncing through a running larder-server
-LARDER_TEST_SERVER=http://127.0.0.1:8080 \
+# Two devices syncing through a running larder-server (HTTPS; the test
+# pins the certificate the server shows)
+LARDER_TEST_SERVER=https://127.0.0.1:8080 \
   cargo test -p larder-infrastructure --test server_e2e -- --ignored
 ```
 
@@ -68,7 +71,9 @@ Needs the system WebView. On Arch Linux: `sudo pacman -S webkit2gtk-4.1 xdotool`
 cargo run -p larder
 ```
 
-Data is stored in `~/.local/share/larder/larder.db` (override with `LARDER_DATA_DIR`).
+Data is stored encrypted in `~/.local/share/larder/larder.db` (override with `LARDER_DATA_DIR`). The key is in the system keychain (GNOME Keyring or KWallet on Linux), under "larder"; without one, in `~/.config/larder/db.key` (override with `LARDER_KEY_FILE`). A database from before encryption cannot be read: it is set aside as `larder.db.unreadable` and the app starts empty.
+
+To sync, start [`larder-server`](https://github.com/Arthlec/larder-server), then in **Settings → Household sync** enter `https://<address>:8080`. The app shows the server's certificate fingerprint: compare it with the one the server printed at start-up before tapping **Trust and continue**.
 
 ### Android
 
@@ -82,16 +87,18 @@ cd crates/app
 JAVA_HOME=/path/to/jdk-21 dx build --android --target aarch64-linux-android
 ```
 
-The Kotlin part of the app (expiry reminders) is in `crates/app/android/`; `dx` bundles it automatically.
+The Kotlin part of the app (expiry reminders, database key) is in `crates/app/android/`; `dx` bundles it automatically. Building also compiles SQLCipher and OpenSSL's cipher code for the phone, which needs `perl` and `make`.
 
 Things to check on the first run on a phone:
 
-1. The app starts and keeps its data across restarts (the database path in `crates/app/src/services.rs` assumes the app's private files directory for the identifier in `Dioxus.toml`).
-2. Online recipes load (`INTERNET` permission).
-3. On Android 13 or later, the app asks for permission to show notifications on first launch.
-4. With food expiring within the reminder lead time, a "Food to use soon" notification appears on launch, and only once that day.
-5. With the app closed, a reminder appears the next day around 09:00 (WorkManager may delay it a little to save battery). Quicker check: find the job id with `adb shell dumpsys jobscheduler | grep com.larder.app`, then force it with `adb shell cmd jobscheduler run -f com.larder.app <id>`.
-6. Tapping the notification opens the app.
+1. The app starts and keeps its data across restarts (the database path in `crates/app/src/services.rs` assumes the app's private files directory for the identifier in `Dioxus.toml`). This also checks the database key: it comes from the Android Keystore through `LarderKeys`, called before the UI starts. If it fails, `adb logcat -s LarderKeys` says why.
+2. The database is encrypted: `adb shell run-as com.larder.app head -c 16 files/larder.db` must not print `SQLite format 3`.
+3. Sync over HTTPS: signing in shows the server's fingerprint, and it matches the server's start-up line.
+4. Online recipes load (`INTERNET` permission).
+5. On Android 13 or later, the app asks for permission to show notifications on first launch.
+6. With food expiring within the reminder lead time, a "Food to use soon" notification appears on launch, and only once that day.
+7. With the app closed, a reminder appears the next day around 09:00 (WorkManager may delay it a little to save battery). Quicker check: find the job id with `adb shell dumpsys jobscheduler | grep com.larder.app`, then force it with `adb shell cmd jobscheduler run -f com.larder.app <id>`.
+8. Tapping the notification opens the app.
 
 ## Architecture
 
@@ -101,7 +108,7 @@ Clean architecture in four crates; dependencies only point inward.
 crates/
 ├── domain/          Entities and rules. No IO.            (diet, catalogue, expiry, matcher)
 ├── application/     Use cases + ports (traits).           depends on: domain
-├── infrastructure/  Adapters: SQLite, HTTP, notifications. depends on: application, domain
+├── infrastructure/  Adapters: SQLCipher, HTTPS, notifications. depends on: application, domain
 └── app/             Dioxus UI + composition root.          depends on: all
 ```
 
@@ -113,6 +120,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit and [doc
 - Ingredient names are matched through a bundled catalogue of about 160 common ingredients with aliases. An ingredient the catalogue does not know still matches by name, but its diet compatibility cannot be checked; such recipes are flagged rather than hidden.
 - On Android, background reminders are planned 14 days ahead from what this phone knows. Food added on another phone of the household is covered after this phone's next sync; if the app is not opened for 14 days, reminders stop.
 - Sync resolves conflicts by "last write wins" using each device's clock. A device with a badly wrong clock can win or lose conflicts it should not.
+- The server's certificate is trusted on first use: the fingerprint check at the first sign-in is what protects against someone intercepting the connection. Skipping it defeats the protection.
+- Losing the database key (restoring the app's files on another phone, resetting the Android Keystore) makes local data unreadable. What was shared with the household comes back by signing in again.
 
 ## Roadmap
 
@@ -126,7 +135,9 @@ Done:
 - [x] Two-tier dish suggestions favouring food about to expire
 - [x] Online recipes (TheMealDB, Spoonacular) with offline own recipes and favourites, clearly badged
 - [x] Add a dish's missing ingredients to the shopping list
-- [x] Household sync through `larder-server`
+- [x] Household sync through `larder-server`, over HTTPS with the server's certificate pinned
+- [x] Encrypted local database, excluded from backups
+- [x] Sign out of one device or all of them
 
 Next:
 

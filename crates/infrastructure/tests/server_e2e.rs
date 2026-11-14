@@ -3,13 +3,16 @@
 //! Start the server from the `larder-server` repo, then:
 //!
 //! ```sh
-//! LARDER_TEST_SERVER=http://127.0.0.1:8080 cargo test -p larder-infrastructure \
+//! LARDER_TEST_SERVER=https://127.0.0.1:8080 cargo test -p larder-infrastructure \
 //!     --test server_e2e -- --ignored
 //! ```
+//!
+//! The test accepts the fingerprint the server shows, as a user would after
+//! comparing it, and checks that a wrong one is refused.
 
 use std::sync::Arc;
 
-use larder_application::ports::Repository;
+use larder_application::ports::{Probe, Repository};
 use larder_application::{AppError, SyncService};
 use larder_domain::{
     FoodCategory, PantryItem, Recipe, RecipeIngredient, RecipeSource, ShoppingItem,
@@ -41,6 +44,27 @@ async fn two_devices_share_pantry_shopping_list_and_recipes() {
     let (ana_name, bob_name) = (format!("ana-{}", &run[20..]), format!("bob-{}", &run[20..]));
     let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
 
+    // A wrong pin is refused before any password is sent.
+    let (url, probe) = device().sync.probe(&url).await.unwrap();
+    let Probe::Unverified { fingerprint } = probe else {
+        panic!("the test server has a self-signed certificate");
+    };
+    let pin = Some(fingerprint.as_str());
+    let wrong = "0".repeat(64);
+    let err = device()
+        .sync
+        .sign_in(&url, Some(&wrong), "nobody", "whatever1", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err, AppError::CertificateChanged);
+    // No pin, and no public authority vouches for it.
+    let err = device()
+        .sync
+        .sign_in(&url, None, "nobody", "whatever1", false)
+        .await
+        .unwrap_err();
+    assert_eq!(err, AppError::UntrustedCertificate);
+
     // Ana has data before she ever signs in.
     let ana = device();
     let milk = PantryItem::new(
@@ -71,7 +95,7 @@ async fn two_devices_share_pantry_shopping_list_and_recipes() {
     ana.db.recipes().save(&favourite).unwrap();
 
     ana.sync
-        .sign_in(&url, &ana_name, "correct horse", true)
+        .sign_in(&url, pin, &ana_name, "correct horse", true)
         .await
         .unwrap();
     let session = ana.sync.create_household("Test home").await.unwrap();
@@ -82,7 +106,7 @@ async fn two_devices_share_pantry_shopping_list_and_recipes() {
     // Bob joins with the invite code and receives everything.
     let bob = device();
     bob.sync
-        .sign_in(&url, &bob_name, "battery staple", true)
+        .sign_in(&url, pin, &bob_name, "battery staple", true)
         .await
         .unwrap();
     let joined = bob.sync.join_household(&code).await.unwrap();
@@ -119,7 +143,7 @@ async fn two_devices_share_pantry_shopping_list_and_recipes() {
     let phone = device();
     let session = phone
         .sync
-        .sign_in(&url, &ana_name, "correct horse", false)
+        .sign_in(&url, pin, &ana_name, "correct horse", false)
         .await
         .unwrap();
     assert_eq!(session.household.as_deref(), Some("Test home"));
@@ -131,11 +155,19 @@ async fn two_devices_share_pantry_shopping_list_and_recipes() {
     let stranger = device();
     let err = stranger
         .sync
-        .sign_in(&url, &ana_name, "wrong password", false)
+        .sign_in(&url, pin, &ana_name, "wrong password", false)
         .await
         .unwrap_err();
     assert_eq!(
         err,
         AppError::Unauthorized("wrong username or password".into())
     );
+
+    // Signing out ends the session on the server; signing out everywhere
+    // ends the other devices' sessions too.
+    bob.sync.sign_out().await.unwrap();
+    assert_eq!(bob.sync.sync().await.unwrap_err(), AppError::NotSignedIn);
+    phone.sync.sign_out_everywhere().await.unwrap();
+    assert_eq!(ana.sync.sync().await.unwrap_err(), AppError::SessionExpired);
+    assert_eq!(ana.sync.session().unwrap(), None);
 }

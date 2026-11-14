@@ -245,6 +245,11 @@ pub struct FakeServer {
     page_size: Mutex<usize>,
     offline: Mutex<bool>,
     push_sizes: Mutex<Vec<usize>>,
+    probed: Mutex<Vec<String>>,
+    fingerprints: Mutex<Vec<Option<String>>>,
+    logouts: Mutex<Vec<String>>,
+    logouts_all: Mutex<Vec<String>>,
+    revoked: Mutex<bool>,
 }
 
 impl Default for FakeServer {
@@ -257,6 +262,11 @@ impl Default for FakeServer {
             page_size: Mutex::new(1000),
             offline: Mutex::new(false),
             push_sizes: Mutex::default(),
+            probed: Mutex::default(),
+            fingerprints: Mutex::default(),
+            logouts: Mutex::default(),
+            logouts_all: Mutex::default(),
+            revoked: Mutex::new(false),
         }
     }
 }
@@ -277,9 +287,41 @@ impl FakeServer {
     pub fn go_offline(&self) {
         *self.offline.lock().unwrap() = true;
     }
+    pub fn go_online(&self) {
+        *self.offline.lock().unwrap() = false;
+    }
+    /// The server ends every session, as on expiry or revocation.
+    pub fn revoke_tokens(&self) {
+        *self.revoked.lock().unwrap() = true;
+    }
+    pub fn probed(&self) -> Vec<String> {
+        self.probed.lock().unwrap().clone()
+    }
+    /// The pinned fingerprint of every authenticated request.
+    pub fn fingerprints_seen(&self) -> Vec<Option<String>> {
+        self.fingerprints.lock().unwrap().clone()
+    }
+    pub fn logouts(&self) -> Vec<String> {
+        self.logouts.lock().unwrap().clone()
+    }
+    pub fn logouts_all(&self) -> Vec<String> {
+        self.logouts_all.lock().unwrap().clone()
+    }
     fn check_online(&self) -> AppResult<()> {
         if *self.offline.lock().unwrap() {
             Err(AppError::Network("server unreachable".into()))
+        } else {
+            Ok(())
+        }
+    }
+    fn check_session(&self, session: &Session) -> AppResult<()> {
+        self.check_online()?;
+        self.fingerprints
+            .lock()
+            .unwrap()
+            .push(session.server_fingerprint.clone());
+        if *self.revoked.lock().unwrap() {
+            Err(AppError::Unauthorized("sign in again".into()))
         } else {
             Ok(())
         }
@@ -288,7 +330,19 @@ impl FakeServer {
 
 #[async_trait]
 impl ServerGateway for FakeServer {
-    async fn register(&self, _url: &str, username: &str, password: &str) -> AppResult<String> {
+    async fn probe(&self, url: &str) -> AppResult<Probe> {
+        self.check_online()?;
+        self.probed.lock().unwrap().push(url.into());
+        Ok(Probe::Unverified {
+            fingerprint: "ab12".into(),
+        })
+    }
+    async fn register(
+        &self,
+        _server: &ServerAddress,
+        username: &str,
+        password: &str,
+    ) -> AppResult<String> {
         self.check_online()?;
         let mut users = self.users.lock().unwrap();
         if users.contains_key(username) {
@@ -297,15 +351,30 @@ impl ServerGateway for FakeServer {
         users.insert(username.into(), password.into());
         Ok(format!("token-{username}"))
     }
-    async fn login(&self, _url: &str, username: &str, password: &str) -> AppResult<String> {
+    async fn login(
+        &self,
+        _server: &ServerAddress,
+        username: &str,
+        password: &str,
+    ) -> AppResult<String> {
         self.check_online()?;
         match self.users.lock().unwrap().get(username) {
             Some(p) if p == password => Ok(format!("token-{username}")),
             _ => Err(AppError::Unauthorized("wrong username or password".into())),
         }
     }
-    async fn household(&self, session: &Session) -> AppResult<Option<Household>> {
+    async fn logout(&self, session: &Session) -> AppResult<()> {
         self.check_online()?;
+        self.logouts.lock().unwrap().push(session.token.clone());
+        Ok(())
+    }
+    async fn logout_all(&self, session: &Session) -> AppResult<()> {
+        self.check_session(session)?;
+        self.logouts_all.lock().unwrap().push(session.token.clone());
+        Ok(())
+    }
+    async fn household(&self, session: &Session) -> AppResult<Option<Household>> {
+        self.check_session(session)?;
         if self.members.lock().unwrap().contains(&session.username) {
             Ok(self.household.lock().unwrap().clone())
         } else {
@@ -313,7 +382,7 @@ impl ServerGateway for FakeServer {
         }
     }
     async fn create_household(&self, session: &Session, name: &str) -> AppResult<Household> {
-        self.check_online()?;
+        self.check_session(session)?;
         let household = Household {
             name: name.into(),
             invite_code: "INVITE1".into(),
@@ -323,7 +392,7 @@ impl ServerGateway for FakeServer {
         Ok(household)
     }
     async fn join_household(&self, session: &Session, invite_code: &str) -> AppResult<Household> {
-        self.check_online()?;
+        self.check_session(session)?;
         match self.household.lock().unwrap().clone() {
             Some(h) if h.invite_code == invite_code => {
                 self.members.lock().unwrap().push(session.username.clone());
@@ -332,14 +401,14 @@ impl ServerGateway for FakeServer {
             _ => Err(AppError::Remote("unknown invite code".into())),
         }
     }
-    async fn push(&self, _session: &Session, records: &[SyncRecord]) -> AppResult<()> {
-        self.check_online()?;
+    async fn push(&self, session: &Session, records: &[SyncRecord]) -> AppResult<()> {
+        self.check_session(session)?;
         self.push_sizes.lock().unwrap().push(records.len());
         self.records.lock().unwrap().extend_from_slice(records);
         Ok(())
     }
-    async fn pull(&self, _session: &Session, cursor: i64) -> AppResult<PullResult> {
-        self.check_online()?;
+    async fn pull(&self, session: &Session, cursor: i64) -> AppResult<PullResult> {
+        self.check_session(session)?;
         let all = self.records.lock().unwrap();
         let size = *self.page_size.lock().unwrap();
         let start = (cursor as usize).min(all.len());

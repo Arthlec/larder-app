@@ -17,8 +17,11 @@ pub(crate) fn network(e: reqwest::Error) -> AppError {
     AppError::Network(e.without_url().to_string())
 }
 
+/// Client for the recipe providers: HTTPS only (an API key can travel in
+/// the query string), checked against the bundled public roots.
 pub(crate) fn client() -> reqwest::Client {
     reqwest::Client::builder()
+        .https_only(true)
         .timeout(Duration::from_secs(15))
         .user_agent(concat!("larder/", env!("CARGO_PKG_VERSION")))
         .build()

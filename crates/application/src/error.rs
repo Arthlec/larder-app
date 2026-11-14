@@ -18,6 +18,20 @@ pub enum AppError {
     Remote(String),
     #[error("no sync server is configured")]
     NoServer,
+    #[error("the server address must start with https://")]
+    InsecureUrl,
+    /// A pinned server presented another certificate.
+    #[error(
+        "the server's certificate changed. If the server was reinstalled or its certificate reset, sign out and sign in again; otherwise someone may be intercepting the connection"
+    )]
+    CertificateChanged,
+    /// No pinned fingerprint, and no public authority vouches for it.
+    #[error("the server's certificate is not trusted; sign in again to check its fingerprint")]
+    UntrustedCertificate,
+    #[error("{0}")]
+    TooManyAttempts(String),
+    #[error("your session has ended, please sign in again")]
+    SessionExpired,
     #[error("sign in first")]
     NotSignedIn,
 }

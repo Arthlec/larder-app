@@ -11,7 +11,7 @@ use larder_domain::{
     ShoppingItem, StorageLocation, Unit,
 };
 
-use super::Database;
+use super::{Database, DatabaseKey, Opened};
 
 /// A database whose clock the test controls.
 fn db() -> (Database, Arc<AtomicI64>) {
@@ -159,18 +159,118 @@ fn settings_default_then_round_trip() {
     assert_eq!(repo.load().unwrap(), settings);
 }
 
-#[test]
-fn data_survives_reopening_the_file() {
+fn temp_db_path() -> (std::path::PathBuf, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("larder-test-{}", larder_domain::new_id()));
     let path = dir.join("nested").join("larder.db");
+    (dir, path)
+}
+
+#[test]
+fn data_survives_reopening_the_file() {
+    let (dir, path) = temp_db_path();
+    let key = DatabaseKey::generate().unwrap();
     let item = milk();
     {
-        let db = Database::open(&path).unwrap();
+        let db = Database::open(&path, &key).unwrap();
         db.pantry().save(&item).unwrap();
     }
-    let db = Database::open(&path).unwrap();
+    let db = Database::open(&path, &key).unwrap();
     assert_eq!(db.pantry().list().unwrap(), [item]);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_file_is_encrypted() {
+    let (dir, path) = temp_db_path();
+    let key = DatabaseKey::generate().unwrap();
+    {
+        let db = Database::open(&path, &key).unwrap();
+        db.pantry().save(&milk()).unwrap();
+        let version: String = db
+            .conn()
+            .query_row("PRAGMA cipher_version", [], |r| r.get(0))
+            .unwrap();
+        assert!(!version.is_empty(), "built with SQLCipher");
+    }
+    let raw = std::fs::read(&path).unwrap();
+    assert!(!raw.starts_with(b"SQLite format 3\0"));
+    assert!(!raw.windows(4).any(|w| w == b"Milk"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_wrong_key_cannot_open_it() {
+    let (dir, path) = temp_db_path();
+    Database::open(&path, &DatabaseKey::generate().unwrap())
+        .unwrap()
+        .pantry()
+        .save(&milk())
+        .unwrap();
+    assert!(Database::open(&path, &DatabaseKey::generate().unwrap()).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_unreadable_file_is_set_aside_and_replaced() {
+    let (dir, path) = temp_db_path();
+    let old_key = DatabaseKey::generate().unwrap();
+    Database::open(&path, &old_key)
+        .unwrap()
+        .pantry()
+        .save(&milk())
+        .unwrap();
+    let new_key = DatabaseKey::generate().unwrap();
+    let (db, opened) = Database::open_or_set_aside(&path, &new_key).unwrap();
+    let aside = path.with_extension("db.unreadable");
+    assert_eq!(opened, Opened::SetAside(aside.clone()));
+    assert!(db.pantry().list().unwrap().is_empty());
+    // The old file is kept, still readable with its own key.
+    drop(db);
+    assert_eq!(
+        Database::open(&aside, &old_key)
+            .unwrap()
+            .pantry()
+            .list()
+            .unwrap()
+            .len(),
+        1
+    );
+    // The next start opens the new file normally.
+    assert_eq!(
+        Database::open_or_set_aside(&path, &new_key).unwrap().1,
+        Opened::Normally
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_old_unencrypted_file_counts_as_unreadable() {
+    let (dir, path) = temp_db_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    {
+        let plain = rusqlite::Connection::open(&path).unwrap();
+        plain
+            .execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+            .unwrap();
+    }
+    let (_, opened) =
+        Database::open_or_set_aside(&path, &DatabaseKey::generate().unwrap()).unwrap();
+    assert!(matches!(opened, Opened::SetAside(_)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn key_hex_round_trips_and_is_not_printed() {
+    let key = DatabaseKey::generate().unwrap();
+    assert_eq!(DatabaseKey::from_hex(&key.to_hex()).unwrap(), key);
+    assert!(DatabaseKey::from_hex("abc").is_err());
+    assert_eq!(format!("{key:?}"), "DatabaseKey(..)");
 }
 
 #[test]

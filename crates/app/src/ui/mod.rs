@@ -5,7 +5,7 @@ mod settings;
 mod shopping;
 
 use dioxus::prelude::*;
-use larder_application::error::AppResult;
+use larder_application::error::{AppError, AppResult};
 
 use crate::services::svc;
 
@@ -63,6 +63,11 @@ pub fn sync_in_background(report: bool) {
                     ));
                 }
             }
+            // Shown even for a background sync: the user has to act.
+            Err(e @ (AppError::SessionExpired | AppError::CertificateChanged)) => {
+                changed();
+                notice(e.to_string());
+            }
             Err(e) => {
                 if report {
                     notice(format!("Sync failed: {e}"));
@@ -89,6 +94,11 @@ pub fn start_tab() -> String {
 #[component]
 pub fn App() -> Element {
     let _ = REV();
+    use_hook(|| {
+        if let Some(message) = &svc().startup_notice {
+            notice(message.clone());
+        }
+    });
     let onboarding = svc().settings.needs_onboarding().unwrap_or(false);
 
     rsx! {

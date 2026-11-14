@@ -15,10 +15,13 @@ use larder_domain::{
     ShoppingItem, StorageLocation, Unit, shopping::default_location,
 };
 use larder_infrastructure::Database;
+use larder_infrastructure::db_key::default_key_store;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args().nth(1).ok_or("usage: seed <data-dir>")?;
-    let db = Database::open(&PathBuf::from(dir).join("larder.db"))?;
+    // The same key the app will use on this machine.
+    let key = default_key_store().load_or_create()?;
+    let db = Database::open(&PathBuf::from(dir).join("larder.db"), &key)?;
     let catalogue = IngredientCatalogue::bundled();
     let today = Local::now().date_naive();
 
