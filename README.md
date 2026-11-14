@@ -32,13 +32,16 @@ This is the app. Household sharing needs the companion server, [`larder-server`]
 
 ## Run it
 
-Both repositories must sit side by side, because the app uses the server's API contract crate through a relative path:
+The app builds on its own. The server's API contract crate, `larder-api-types`, is fetched by Cargo from a tagged release of [`larder-server`](https://github.com/Arthlec/larder-server) (see `Cargo.toml`).
 
+To work on the contract and the app at the same time, clone both repositories side by side and create an uncommitted `.cargo/config.toml` in this repo (it is git-ignored):
+
+```toml
+[patch."https://github.com/Arthlec/larder-server"]
+larder-api-types = { path = "../larder-server/crates/api-types" }
 ```
-larder/
-├── larder-app/      (this repo)
-└── larder-server/
-```
+
+While this override is active, Cargo rewrites `Cargo.lock` to point at the local copy: do not commit `Cargo.lock` then. When the contract change is done, tag the server, update the tag in `Cargo.toml`, and remove the override.
 
 ### Tests
 

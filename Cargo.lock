@@ -2526,6 +2526,7 @@ dependencies = [
 [[package]]
 name = "larder-api-types"
 version = "0.1.0"
+source = "git+https://github.com/Arthlec/larder-server?tag=v0.1.0#d59bba24d3880d2c66964306d26f1b50b0bcc2fd"
 dependencies = [
  "serde",
  "uuid",
