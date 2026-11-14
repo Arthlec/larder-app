@@ -14,10 +14,10 @@ jobs:
     steps:
       # The app depends on the `larder-api-types` crate of the server repo
       # through a relative path, so both repos are checked out side by side.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: larder-app
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: ${{ github.repository_owner }}/larder-server
           path: larder-server
@@ -44,10 +44,10 @@ jobs:
   android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: larder-app
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: ${{ github.repository_owner }}/larder-server
           path: larder-server
