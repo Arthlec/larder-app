@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # The app depends on the `larder-api-types` crate of the server repo
+      # through a relative path, so both repos are checked out side by side.
+      - uses: actions/checkout@v4
+        with:
+          path: larder-app
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/larder-server
+          path: larder-server
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: larder-app
+      - name: Format
+        working-directory: larder-app
+        run: cargo fmt --all --check
+      # --no-default-features builds the UI without a renderer, so CI needs
+      # no WebView system libraries.
+      - name: Clippy
+        working-directory: larder-app
+        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+      - name: Test
+        working-directory: larder-app
+        run: cargo test --workspace --no-default-features

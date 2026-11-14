@@ -1,0 +1,9 @@
+[application]
+name = "larder"
+
+[bundle]
+identifier = "com.larder.app"
+publisher = "Larder"
+
+[web.app]
+title = "Larder"

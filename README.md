@@ -1,0 +1,139 @@
+# Larder
+
+A kitchen app: keep a shopping list, track what is in your fridge and cupboards, get warned before food expires, and get dish suggestions based on what you have.
+
+Written entirely in Rust with [Dioxus](https://dioxuslabs.com). Targets Android first; the same code builds for desktop and is kept open for iOS.
+
+This is the app. Household sharing needs the companion server, [`larder-server`](../larder-server), which is a separate repository.
+
+## What it does
+
+- **Diet first.** On first launch the app asks which diet you follow (omnivore, pescatarian, vegetarian, vegan) and what you avoid (gluten, lactose, nuts, eggs, shellfish). Every suggestion respects it.
+- **Pantry.** List what you have, grouped by where it is (fridge, freezer, pantry, or your own places) or by type of food. Typing a name pre-fills the type, the usual place and a typical expiry date.
+- **Expiry reminders.** Items expired or about to expire are shown at the top of the pantry, counted on the tab, and announced once a day by a system notification (desktop only for now, see [Status](#status)).
+- **Shopping list.** Adding the same ingredient twice merges the lines. Marking a line as bought moves it to the pantry with a default expiry date.
+- **Dish suggestions**, in two groups: *Ready to cook* (you have everything) then *Missing a few ingredients* (with the list, and a button to add them to the shopping list). Dishes that use food about to expire come first.
+- **Online and offline recipes.** Suggestions mix online recipes with the ones stored on your device. Every recipe carries a badge: `Online`, `Offline · My recipe` or `Offline · Favourite`. You can write your own recipes and save online ones as favourites; both work without internet.
+- **Household sync.** Pantry, shopping list, your recipes and favourites are shared with the people you live with through your own server. The diet stays personal to each device.
+
+## Status
+
+| Part | State |
+|---|---|
+| Domain, use cases, storage, recipe providers, sync client | Done, covered by 167 automated tests |
+| Sync against a real server | Verified end to end with two simulated devices |
+| TheMealDB provider | Verified against the live API |
+| Spoonacular provider | Written from the API documentation, tested with hand-written responses only: not yet tried with a real key |
+| UI | Written and type-checked. **Not yet run**: the machine it was written on lacks the WebView library, so no screen has been seen or clicked |
+| Android build | **Not done yet.** Needs the Android SDK/NDK and `dioxus-cli`; see [Android](#android) |
+| Notifications on Android/iOS | Not implemented; the in-app "Use soon" list and tab badge work everywhere |
+
+## Run it
+
+Both repositories must sit side by side, because the app uses the server's API contract crate through a relative path:
+
+```
+larder/
+├── larder-app/      (this repo)
+└── larder-server/
+```
+
+### Tests
+
+```sh
+cargo test --workspace --no-default-features
+```
+
+`--no-default-features` builds the UI without a renderer, so no system WebView library is needed. Two tests are skipped by default because they need the network:
+
+```sh
+# Live TheMealDB search
+cargo test -p larder-infrastructure -- --ignored live
+
+# Two devices syncing through a running larder-server
+LARDER_TEST_SERVER=http://127.0.0.1:8080 \
+  cargo test -p larder-infrastructure --test server_e2e -- --ignored
+```
+
+### Desktop
+
+Needs the system WebView. On Arch Linux: `sudo pacman -S webkit2gtk-4.1 xdotool`. On Debian/Ubuntu: `sudo apt install libwebkit2gtk-4.1-dev libxdo-dev`.
+
+```sh
+cargo run -p larder
+```
+
+Data is stored in `~/.local/share/larder/larder.db` (override with `LARDER_DATA_DIR`).
+
+### Android
+
+Not set up yet. The intended steps:
+
+```sh
+cargo install dioxus-cli
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+# Install the Android SDK and NDK, then set ANDROID_HOME and ANDROID_NDK_HOME
+cd crates/app
+dx serve --platform android
+```
+
+Things to check on the first Android build: the database path in `crates/app/src/services.rs` (it assumes the app's private files directory for the identifier in `Dioxus.toml`), and the `INTERNET` permission.
+
+## Architecture
+
+Clean architecture in four crates; dependencies only point inward.
+
+```
+crates/
+├── domain/          Entities and rules. No IO.            (diet, catalogue, expiry, matcher)
+├── application/     Use cases + ports (traits).           depends on: domain
+├── infrastructure/  Adapters: SQLite, HTTP, notifications. depends on: application, domain
+└── app/             Dioxus UI + composition root.          depends on: all
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit and [docs/DECISIONS.md](docs/DECISIONS.md) for why each technology was chosen.
+
+## Known limits
+
+- Suggestions compare ingredient *presence*, not quantities: having one egg counts as having eggs.
+- Ingredient names are matched through a bundled catalogue of about 160 common ingredients with aliases. An ingredient the catalogue does not know still matches by name, but its diet compatibility cannot be checked; such recipes are flagged rather than hidden.
+- Sync resolves conflicts by "last write wins" using each device's clock. A device with a badly wrong clock can win or lose conflicts it should not.
+
+## Roadmap
+
+Done:
+
+- [x] Diet onboarding and exclusions
+- [x] Pantry by location and by food type, with suggested expiry dates
+- [x] Expiry list, tab badge, daily desktop notification
+- [x] Shopping list; bought items move to the pantry
+- [x] Two-tier dish suggestions favouring food about to expire
+- [x] Online recipes (TheMealDB, Spoonacular) with offline own recipes and favourites, clearly badged
+- [x] Add a dish's missing ingredients to the shopping list
+- [x] Household sync through `larder-server`
+
+Next:
+
+- [ ] Run and polish the UI on desktop
+- [ ] Android build and on-device test
+- [ ] Background expiry notifications on Android (WorkManager) and iOS
+- [ ] Try the Spoonacular provider with a real key
+
+Ideas for later:
+
+- [ ] Barcode scanning to add items (Open Food Facts)
+- [ ] Weekly meal planner that generates the shopping list
+- [ ] Quantity-aware matching and portion scaling
+- [ ] Food-waste statistics (what expired, how often)
+- [ ] Automatic restocking: put staples on the list when they run low
+- [ ] Nutrition information per dish
+- [ ] Import a receipt photo into the pantry
+- [ ] Shopping list ordered by shop aisle
+- [ ] Home-screen widget with what expires soon
+- [ ] "Invent a dish from my fridge" using an AI model
+- [ ] More languages (strings are in the UI crate only, ready to be extracted)
+- [ ] Larger, editable ingredient catalogue
+
+## License
+
+[MIT](LICENSE)

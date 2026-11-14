@@ -1,0 +1,28 @@
+[package]
+name = "larder-infrastructure"
+description = "Adapters for Larder: SQLite storage, recipe APIs, sync server client, notifications."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+larder-domain.workspace = true
+larder-application.workspace = true
+larder-api-types.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+futures = { version = "0.3", default-features = false, features = ["std"] }
+# bundled: SQLite is compiled in, so the same code runs on Android and iOS.
+rusqlite = { version = "0.42", features = ["bundled"] }
+# rustls with bundled roots: no OpenSSL to cross-compile for mobile.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+notify-rust = "4"
+
+[dev-dependencies]
+tokio.workspace = true
+wiremock = "0.6"

@@ -1,0 +1,32 @@
+{
+ "meals": [
+  {
+   "strMeal": "\u00c6bleskiver",
+   "strMealThumb": "https://www.themealdb.com/images/media/meals/wkhg581762773124.jpg",
+   "idMeal": "53120",
+   "strArea": "Norway",
+   "strCountry": "Norway"
+  },
+  {
+   "strMeal": "Aj\u00ed de Aguacate Recipe (Colombian Spicy Avocado Sauce)",
+   "strMealThumb": "https://www.themealdb.com/images/media/meals/jyvy8u1783800448.jpg",
+   "idMeal": "53525",
+   "strArea": null,
+   "strCountry": "Colombia"
+  },
+  {
+   "strMeal": "Amok Trey \u2013 Cambodian Fish Curry",
+   "strMealThumb": "https://www.themealdb.com/images/media/meals/diuub11782687570.jpg",
+   "idMeal": "53495",
+   "strArea": null,
+   "strCountry": "Cambodia"
+  },
+  {
+   "strMeal": "Apple Potato Mash (Hete bliksem) ",
+   "strMealThumb": "https://www.themealdb.com/images/media/meals/pa03n41777540582.jpg",
+   "idMeal": "53389",
+   "strArea": "Netherlands",
+   "strCountry": "Netherlands"
+  }
+ ]
+}

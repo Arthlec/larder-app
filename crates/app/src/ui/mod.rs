@@ -1,0 +1,157 @@
+mod onboarding;
+mod pantry;
+mod recipes;
+mod settings;
+mod shopping;
+
+use dioxus::prelude::*;
+use larder_application::error::AppResult;
+
+use crate::services::svc;
+
+const CSS: &str = include_str!("../../assets/main.css");
+
+/// Bumped after every change to stored data, so screens re-read it.
+pub static REV: GlobalSignal<u32> = Signal::global(|| 0);
+/// Message shown at the bottom of the screen until dismissed.
+pub static NOTICE: GlobalSignal<Option<String>> = Signal::global(|| None);
+
+pub fn changed() {
+    *REV.write() += 1;
+}
+
+pub fn notice(message: impl Into<String>) {
+    *NOTICE.write() = Some(message.into());
+}
+
+/// Runs a use case from an event handler: refreshes the screens on success,
+/// shows the error otherwise. Returns the value on success.
+pub fn run<T>(result: AppResult<T>) -> Option<T> {
+    match result {
+        Ok(value) => {
+            changed();
+            Some(value)
+        }
+        Err(e) => {
+            notice(e.to_string());
+            None
+        }
+    }
+}
+
+/// Syncs with the household server if this device is set up for it.
+pub fn sync_in_background(report: bool) {
+    let ready = svc()
+        .sync
+        .session()
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.household.is_some());
+    if !ready {
+        return;
+    }
+    spawn(async move {
+        match svc().sync.sync().await {
+            Ok(result) => {
+                if result.pulled > 0 {
+                    changed();
+                }
+                if report {
+                    notice(format!(
+                        "Synced: {} sent, {} received",
+                        result.pushed, result.pulled
+                    ));
+                }
+            }
+            Err(e) => {
+                if report {
+                    notice(format!("Sync failed: {e}"));
+                }
+            }
+        }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Pantry,
+    Shopping,
+    Recipes,
+    Settings,
+}
+
+#[component]
+pub fn App() -> Element {
+    let _ = REV();
+    let onboarding = svc().settings.needs_onboarding().unwrap_or(false);
+
+    rsx! {
+        style { {CSS} }
+        if onboarding {
+            onboarding::Onboarding {}
+        } else {
+            Shell {}
+        }
+        if let Some(message) = NOTICE() {
+            div { class: "notice", onclick: move |_| *NOTICE.write() = None,
+                span { "{message}" }
+                span { class: "notice-close", "✕" }
+            }
+        }
+    }
+}
+
+#[component]
+fn Shell() -> Element {
+    let mut tab = use_signal(|| Tab::Pantry);
+
+    // Once per launch: today's expiry reminder, and a first sync.
+    use_hook(|| {
+        // A failed system notification is not worth interrupting the user:
+        // the same information is on the Pantry tab.
+        let _ = svc().reminders.check_and_notify();
+        sync_in_background(false);
+    });
+
+    let _ = REV();
+    let lead = svc()
+        .settings
+        .get()
+        .map(|s| s.reminder_lead_days)
+        .unwrap_or(3);
+    let urgent = svc()
+        .pantry
+        .needing_attention(lead)
+        .map(|v| v.len())
+        .unwrap_or(0);
+
+    let tabs = [
+        (Tab::Pantry, "Pantry"),
+        (Tab::Shopping, "Shopping"),
+        (Tab::Recipes, "Recipes"),
+        (Tab::Settings, "Settings"),
+    ];
+
+    rsx! {
+        main { class: "screen",
+            match tab() {
+                Tab::Pantry => rsx! { pantry::PantryScreen {} },
+                Tab::Shopping => rsx! { shopping::ShoppingScreen {} },
+                Tab::Recipes => rsx! { recipes::RecipesScreen {} },
+                Tab::Settings => rsx! { settings::SettingsScreen {} },
+            }
+        }
+        nav { class: "tabs",
+            for (target, label) in tabs {
+                button {
+                    class: if tab() == target { "tab active" } else { "tab" },
+                    onclick: move |_| tab.set(target),
+                    "{label}"
+                    if target == Tab::Pantry && urgent > 0 {
+                        span { class: "badge", "{urgent}" }
+                    }
+                }
+            }
+        }
+    }
+}

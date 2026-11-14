@@ -1,0 +1,97 @@
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use larder_application::error::AppResult;
+use larder_application::{
+    PantryService, RecipeService, ReminderService, SettingsService, ShoppingService, SyncService,
+};
+use larder_domain::IngredientCatalogue;
+use larder_infrastructure::{
+    Database, HttpServerGateway, ProviderSelector, SystemClock, SystemNotifier,
+};
+
+/// Every use case, wired to its adapters.
+pub struct Services {
+    pub settings: SettingsService,
+    pub pantry: PantryService,
+    pub shopping: ShoppingService,
+    pub recipes: RecipeService,
+    pub reminders: ReminderService,
+    pub sync: SyncService,
+}
+
+impl Services {
+    pub fn build() -> AppResult<Self> {
+        let db = Database::open(&data_dir().join("larder.db"))?;
+        let clock = Arc::new(SystemClock);
+        let catalogue = Arc::new(IngredientCatalogue::bundled());
+        let pantry_repo = Arc::new(db.pantry());
+        let settings_repo = Arc::new(db.settings());
+
+        let pantry = PantryService::new(pantry_repo.clone(), clock.clone(), catalogue.clone());
+        Ok(Self {
+            settings: SettingsService::new(settings_repo.clone()),
+            shopping: ShoppingService::new(
+                Arc::new(db.shopping()),
+                pantry_repo.clone(),
+                clock.clone(),
+                catalogue.clone(),
+            ),
+            recipes: RecipeService::new(
+                Arc::new(db.recipes()),
+                pantry_repo,
+                settings_repo.clone(),
+                clock.clone(),
+                catalogue.clone(),
+                Arc::new(ProviderSelector::new(db.clone())),
+            ),
+            reminders: ReminderService::new(
+                pantry.clone(),
+                settings_repo.clone(),
+                clock,
+                Arc::new(SystemNotifier),
+            ),
+            sync: SyncService::new(
+                Arc::new(db.sync_store()),
+                Arc::new(HttpServerGateway::new()),
+                settings_repo,
+            ),
+            pantry,
+        })
+    }
+}
+
+/// Where the database lives.
+fn data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("LARDER_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    #[cfg(target_os = "android")]
+    {
+        // The app's private files directory; matches `identifier` in Dioxus.toml.
+        PathBuf::from("/data/data/com.larder.app/files")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let base = std::env::var("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .or_else(|_| std::env::var("APPDATA").map(PathBuf::from))
+            .unwrap_or_else(|_| PathBuf::from("."));
+        base.join("larder")
+    }
+}
+
+static SERVICES: OnceLock<Services> = OnceLock::new();
+
+pub fn install(services: Services) {
+    // Called once from main, before the UI starts.
+    let _ = SERVICES.set(services);
+}
+
+/// The use cases, from anywhere in the UI.
+pub fn svc() -> &'static Services {
+    SERVICES
+        .get()
+        .expect("services are installed before the UI starts")
+}

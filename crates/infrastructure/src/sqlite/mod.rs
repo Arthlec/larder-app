@@ -1,0 +1,218 @@
+//! SQLite persistence.
+//!
+//! Every synced table carries three bookkeeping columns next to the entity's
+//! own columns:
+//!
+//! - `updated_at`: when the row was last modified (ms since epoch),
+//! - `deleted`: tombstone, so deletions can be synced,
+//! - `dirty`: modified locally and not yet accepted by the server.
+//!
+//! The application layer never sees them; they exist only to implement the
+//! `SyncStore` port.
+
+mod entities;
+mod migrations;
+mod sync;
+
+use std::marker::PhantomData;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use larder_application::error::{AppError, AppResult};
+use larder_application::ports::{Repository, SettingsRepository};
+use larder_application::settings::Settings;
+use larder_domain::Id;
+use rusqlite::{Connection, OptionalExtension, params};
+
+pub(crate) use entities::Stored;
+pub use sync::SqliteSyncStore;
+
+pub(crate) fn storage(e: impl std::fmt::Display) -> AppError {
+    AppError::Storage(e.to_string())
+}
+
+type NowMs = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+fn system_now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// One SQLite connection shared by all repositories.
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+    now_ms: NowMs,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> AppResult<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(storage)?;
+        }
+        Self::init(Connection::open(path).map_err(storage)?)
+    }
+
+    pub fn in_memory() -> AppResult<Self> {
+        Self::init(Connection::open_in_memory().map_err(storage)?)
+    }
+
+    fn init(mut conn: Connection) -> AppResult<Self> {
+        conn.pragma_update(None, "foreign_keys", true)
+            .map_err(storage)?;
+        migrations::migrate(&mut conn).map_err(storage)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            now_ms: Arc::new(system_now_ms),
+        })
+    }
+
+    /// Replaces the time source. For tests.
+    pub fn with_clock(mut self, now_ms: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        self.now_ms = Arc::new(now_ms);
+        self
+    }
+
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
+        // A poisoned lock means another thread panicked mid-query; the
+        // connection itself is still valid, so keep going.
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn now_ms(&self) -> i64 {
+        (self.now_ms)()
+    }
+
+    pub fn pantry(&self) -> SqliteRepo<larder_domain::PantryItem> {
+        SqliteRepo::new(self.clone())
+    }
+
+    pub fn shopping(&self) -> SqliteRepo<larder_domain::ShoppingItem> {
+        SqliteRepo::new(self.clone())
+    }
+
+    pub fn recipes(&self) -> SqliteRepo<larder_domain::Recipe> {
+        SqliteRepo::new(self.clone())
+    }
+
+    pub fn settings(&self) -> SqliteSettings {
+        SqliteSettings { db: self.clone() }
+    }
+
+    pub fn sync_store(&self) -> SqliteSyncStore {
+        SqliteSyncStore::new(self.clone())
+    }
+
+    pub(crate) fn kv_get(&self, key: &str) -> AppResult<Option<String>> {
+        self.conn()
+            .query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .map_err(storage)
+    }
+
+    pub(crate) fn kv_set(&self, key: &str, value: &str) -> AppResult<()> {
+        self.conn()
+            .execute(
+                "INSERT INTO kv(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map(|_| ())
+            .map_err(storage)
+    }
+
+    /// Cached HTTP body, if younger than `max_age_ms`.
+    pub(crate) fn cache_get(&self, key: &str, max_age_ms: i64) -> AppResult<Option<String>> {
+        let oldest = self.now_ms() - max_age_ms;
+        self.conn()
+            .query_row(
+                "SELECT body FROM http_cache WHERE key = ?1 AND fetched_at >= ?2",
+                params![key, oldest],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)
+    }
+
+    pub(crate) fn cache_put(&self, key: &str, body: &str) -> AppResult<()> {
+        let now = self.now_ms();
+        self.conn()
+            .execute(
+                "INSERT INTO http_cache(key, body, fetched_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET body = excluded.body, fetched_at = excluded.fetched_at",
+                params![key, body, now],
+            )
+            .map(|_| ())
+            .map_err(storage)
+    }
+}
+
+/// `Repository` over one synced table.
+pub struct SqliteRepo<T> {
+    db: Database,
+    _entity: PhantomData<fn() -> T>,
+}
+
+impl<T> SqliteRepo<T> {
+    fn new(db: Database) -> Self {
+        Self {
+            db,
+            _entity: PhantomData,
+        }
+    }
+}
+
+impl<T: Stored> Repository<T> for SqliteRepo<T> {
+    fn list(&self) -> AppResult<Vec<T>> {
+        T::load_all(&self.db.conn()).map_err(storage)
+    }
+
+    fn get(&self, id: Id) -> AppResult<Option<T>> {
+        T::load(&self.db.conn(), id).map_err(storage)
+    }
+
+    fn save(&self, entity: &T) -> AppResult<()> {
+        let now = self.db.now_ms();
+        let mut conn = self.db.conn();
+        let tx = conn.transaction().map_err(storage)?;
+        entity.upsert(&tx, now, true).map_err(storage)?;
+        tx.commit().map_err(storage)
+    }
+
+    fn delete(&self, id: Id) -> AppResult<()> {
+        let now = self.db.now_ms();
+        // Soft delete: the tombstone is what gets synced.
+        self.db
+            .conn()
+            .execute(
+                &format!(
+                    "UPDATE {} SET deleted = 1, dirty = 1, updated_at = ?2
+                     WHERE id = ?1 AND deleted = 0",
+                    T::TABLE
+                ),
+                params![id.to_string(), now],
+            )
+            .map(|_| ())
+            .map_err(storage)
+    }
+}
+
+pub struct SqliteSettings {
+    db: Database,
+}
+
+impl SettingsRepository for SqliteSettings {
+    fn load(&self) -> AppResult<Settings> {
+        match self.db.kv_get("settings")? {
+            Some(json) => serde_json::from_str(&json).map_err(storage),
+            None => Ok(Settings::default()),
+        }
+    }
+
+    fn save(&self, settings: &Settings) -> AppResult<()> {
+        let json = serde_json::to_string(settings).map_err(storage)?;
+        self.db.kv_set("settings", &json)
+    }
+}
+
+#[cfg(test)]
+mod tests;

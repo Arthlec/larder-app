@@ -1,0 +1,18 @@
+[package]
+name = "larder"
+description = "Larder: kitchen inventory, shopping list and dish recommendations."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+larder-domain.workspace = true
+larder-application.workspace = true
+larder-infrastructure.workspace = true
+chrono.workspace = true
+dioxus = { version = "0.7" }
+
+[features]
+default = ["desktop"]
+desktop = ["dioxus/desktop"]
+mobile = ["dioxus/mobile"]

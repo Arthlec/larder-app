@@ -1,0 +1,16 @@
+[package]
+name = "larder-application"
+description = "Use cases and ports for Larder. Depends only on the domain."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+larder-domain.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
