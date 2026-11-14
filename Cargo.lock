@@ -2520,6 +2520,7 @@ dependencies = [
  "larder-application",
  "larder-domain",
  "larder-infrastructure",
+ "manganis",
 ]
 
 [[package]]

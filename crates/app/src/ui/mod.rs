@@ -120,8 +120,17 @@ fn Shell() -> Element {
     use_hook(|| {
         // A failed system notification is not worth interrupting the user:
         // the same information is on the Pantry tab.
+        #[cfg(target_os = "android")]
+        let _ = crate::android::request_permission();
         let _ = svc().reminders.check_and_notify();
         sync_in_background(false);
+    });
+
+    // Re-plan background reminders whenever the data changes (edits and
+    // syncs bump REV). Without background delivery this does nothing.
+    use_effect(|| {
+        let _ = REV();
+        let _ = svc().reminders.reschedule();
     });
 
     let _ = REV();

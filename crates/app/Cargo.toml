@@ -12,6 +12,10 @@ larder-infrastructure.workspace = true
 chrono.workspace = true
 dioxus = { version = "0.7" }
 
+[target.'cfg(target_os = "android")'.dependencies]
+# Same version dioxus uses; its `ffi` macro bundles the Kotlin in `android/`.
+manganis = "0.7.10"
+
 [features]
 default = ["desktop"]
 desktop = ["dioxus/desktop"]

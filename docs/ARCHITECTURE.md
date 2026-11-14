@@ -48,7 +48,8 @@ Use cases, grouped in services, and the **ports** they need (`ports.rs`):
 | `Repository<T>` | Local storage of pantry items, shopping lines, offline recipes | `SqliteRepo<T>` |
 | `SettingsRepository` | Per-device settings | `SqliteSettings` |
 | `Clock` | Today's date | `SystemClock` |
-| `Notifier` | System notification | `SystemNotifier` |
+| `Notifier` | System notification now | `SystemNotifier` (desktop), `AndroidNotifier` (app crate) |
+| `ReminderScheduler` | Background delivery of planned reminders | `NoopScheduler` (desktop, iOS), `AndroidScheduler` (app crate) |
 | `RecipeCatalog` / `CatalogSelector` | Online recipe search | `MealDbCatalog`, `SpoonacularCatalog`, `ProviderSelector` |
 | `SyncStore` | Local side of sync | `SqliteSyncStore` |
 | `ServerGateway` | Household server | `HttpServerGateway` |
@@ -59,7 +60,7 @@ Notable behaviours decided here rather than in the UI:
 
 - `RecipeService::recommend` degrades to offline recipes when the provider fails, and says so in its result instead of returning an error.
 - An online result that is already saved as a favourite is shown once, as the offline copy.
-- `ReminderService` sends at most one reminder a day and only records it once the notification succeeded.
+- `ReminderService` sends at most one reminder a day and only records it once the notification succeeded. `plan(days)` computes the text each coming day would show from the current pantry; `reschedule()` hands the next 14 days to the platform scheduler.
 - `SyncService` pushes in batches and marks each batch as sent immediately, so an interrupted sync does not resend everything.
 
 ## infrastructure
@@ -68,11 +69,14 @@ Notable behaviours decided here rather than in the UI:
 - **`recipes`** — the two providers. Both return candidate recipes only; ranking is the domain's job. Responses are cached in SQLite for a day.
 - **`server`** — HTTP client for `larder-server`, using the request/response types of the shared `larder-api-types` crate.
 - **`http`** — a one-method `HttpGet` trait so the providers can be tested against recorded responses.
-- **`notifier`** — desktop notifications; a stub that reports failure on mobile.
+- **`notifier`** — desktop notifications; a stub that reports failure on iOS.
+- **`scheduler`** — `NoopScheduler` and `plan_json`, the JSON format the Android worker reads (pinned by a test).
 
 ## app
 
 `services.rs` is the composition root: the only place that names concrete adapters and passes them to the use cases. The UI modules (`ui/`) call services and render; they contain no business rules.
+
+`android.rs` (Android only) bridges to the Kotlin library in `android/`, which `dx build --android` bundles into the APK as a Gradle module: `LarderReminders` stores the plan and schedules a daily WorkManager job; `ReminderWorker` shows the day's entry at 09:00 without starting Rust.
 
 Screens re-read their data when a global revision counter changes, which every successful write bumps. Reads are synchronous SQLite calls, fast enough at household scale to run during rendering.
 

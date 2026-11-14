@@ -3,6 +3,8 @@
 //! This is the only place that knows every layer: it builds the adapters,
 //! hands them to the use cases, and starts the UI.
 
+#[cfg(target_os = "android")]
+mod android;
 mod services;
 mod ui;
 

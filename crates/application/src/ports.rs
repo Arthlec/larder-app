@@ -39,6 +39,12 @@ pub trait Notifier: Send + Sync {
     fn notify(&self, title: &str, body: &str) -> AppResult<()>;
 }
 
+/// Delivers planned reminders later, even when the app is closed (Android).
+/// Each call replaces the previous plan.
+pub trait ReminderScheduler: Send + Sync {
+    fn schedule(&self, plan: &[crate::reminders::PlannedReminder]) -> AppResult<()>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogQuery {
     /// Ingredient names in stock, most urgent (closest to expiry) first.

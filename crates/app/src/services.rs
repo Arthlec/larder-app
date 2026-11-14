@@ -2,13 +2,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use larder_application::error::AppResult;
+use larder_application::ports::{Notifier, ReminderScheduler};
 use larder_application::{
     PantryService, RecipeService, ReminderService, SettingsService, ShoppingService, SyncService,
 };
 use larder_domain::IngredientCatalogue;
-use larder_infrastructure::{
-    Database, HttpServerGateway, ProviderSelector, SystemClock, SystemNotifier,
-};
+use larder_infrastructure::{Database, HttpServerGateway, ProviderSelector, SystemClock};
 
 /// Every use case, wired to its adapters.
 pub struct Services {
@@ -49,7 +48,8 @@ impl Services {
                 pantry.clone(),
                 settings_repo.clone(),
                 clock,
-                Arc::new(SystemNotifier),
+                notifier(),
+                scheduler(),
             ),
             sync: SyncService::new(
                 Arc::new(db.sync_store()),
@@ -58,6 +58,30 @@ impl Services {
             ),
             pantry,
         })
+    }
+}
+
+/// System notifications: the Kotlin plugin on Android, `notify-rust` elsewhere.
+fn notifier() -> Arc<dyn Notifier> {
+    #[cfg(target_os = "android")]
+    {
+        Arc::new(crate::android::AndroidNotifier)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Arc::new(larder_infrastructure::SystemNotifier)
+    }
+}
+
+/// Background delivery of planned reminders exists on Android only.
+fn scheduler() -> Arc<dyn ReminderScheduler> {
+    #[cfg(target_os = "android")]
+    {
+        Arc::new(crate::android::AndroidScheduler)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Arc::new(larder_infrastructure::NoopScheduler)
     }
 }
 

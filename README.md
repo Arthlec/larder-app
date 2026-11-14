@@ -10,7 +10,7 @@ This is the app. Household sharing needs the companion server, [`larder-server`]
 
 - **Diet first.** On first launch the app asks which diet you follow (omnivore, pescatarian, vegetarian, vegan) and what you avoid (gluten, lactose, nuts, eggs, shellfish). Every suggestion respects it.
 - **Pantry.** List what you have, grouped by where it is (fridge, freezer, pantry, or your own places) or by type of food. Typing a name pre-fills the type, the usual place and a typical expiry date.
-- **Expiry reminders.** Items expired or about to expire are shown at the top of the pantry, counted on the tab, and announced once a day by a system notification (desktop only for now, see [Status](#status)).
+- **Expiry reminders.** Items expired or about to expire are shown at the top of the pantry, counted on the tab, and announced once a day by a system notification: at 09:00 on Android even when the app is closed, at start-up on desktop (see [Status](#status)).
 - **Shopping list.** Adding the same ingredient twice merges the lines. Marking a line as bought moves it to the pantry with a default expiry date.
 - **Dish suggestions**, in two groups: *Ready to cook* (you have everything) then *Missing a few ingredients* (with the list, and a button to add them to the shopping list). Dishes that use food about to expire come first.
 - **Online and offline recipes.** Suggestions mix online recipes with the ones stored on your device. Every recipe carries a badge: `Online`, `Offline · My recipe` or `Offline · Favourite`. You can write your own recipes and save online ones as favourites; both work without internet.
@@ -20,13 +20,15 @@ This is the app. Household sharing needs the companion server, [`larder-server`]
 
 | Part | State |
 |---|---|
-| Domain, use cases, storage, recipe providers, sync client | Done, covered by 167 automated tests |
+| Domain, use cases, storage, recipe providers, sync client | Done, covered by 174 automated tests |
 | Sync against a real server | Verified end to end with two simulated devices |
 | TheMealDB provider | Verified against the live API |
 | Spoonacular provider | Written from the API documentation, tested with hand-written responses only: not yet tried with a real key |
 | UI on desktop | Runs. Every screen was checked visually with demo data; buttons and forms have not been clicked through yet |
 | Android build | A debug APK builds and installs on an Android 14 emulator (`dx build --android`, needs JDK 21: Gradle rejects newer Java). **It has never been seen running**: the emulator was killed for lack of memory on the 8 GB development machine each time the app was launched, before a screen could be captured |
-| Notifications on Android/iOS | Not implemented; the in-app "Use soon" list and tab badge work everywhere |
+| Notifications on desktop | Verified: shown at start-up, once a day |
+| Notifications on Android | Written and built: the Kotlin compiles, the APK contains the classes and the merged manifest has the notification permission and WorkManager. **Never run on a device** (see the checklist under [Android](#android)) |
+| Notifications on iOS | Not implemented; the in-app "Use soon" list and tab badge work everywhere |
 
 ## Run it
 
@@ -77,7 +79,16 @@ cd crates/app
 JAVA_HOME=/path/to/jdk-21 dx build --android --target aarch64-linux-android
 ```
 
-Things to check on the first Android build: the database path in `crates/app/src/services.rs` (it assumes the app's private files directory for the identifier in `Dioxus.toml`), and the `INTERNET` permission.
+The Kotlin part of the app (expiry reminders) is in `crates/app/android/`; `dx` bundles it automatically.
+
+Things to check on the first run on a phone:
+
+1. The app starts and keeps its data across restarts (the database path in `crates/app/src/services.rs` assumes the app's private files directory for the identifier in `Dioxus.toml`).
+2. Online recipes load (`INTERNET` permission).
+3. On Android 13 or later, the app asks for permission to show notifications on first launch.
+4. With food expiring within the reminder lead time, a "Food to use soon" notification appears on launch, and only once that day.
+5. With the app closed, a reminder appears the next day around 09:00 (WorkManager may delay it a little to save battery). Quicker check: find the job id with `adb shell dumpsys jobscheduler | grep com.larder.app`, then force it with `adb shell cmd jobscheduler run -f com.larder.app <id>`.
+6. Tapping the notification opens the app.
 
 ## Architecture
 
@@ -97,6 +108,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit and [doc
 
 - Suggestions compare ingredient *presence*, not quantities: having one egg counts as having eggs.
 - Ingredient names are matched through a bundled catalogue of about 160 common ingredients with aliases. An ingredient the catalogue does not know still matches by name, but its diet compatibility cannot be checked; such recipes are flagged rather than hidden.
+- On Android, background reminders are planned 14 days ahead from what this phone knows. Food added on another phone of the household is covered after this phone's next sync; if the app is not opened for 14 days, reminders stop.
 - Sync resolves conflicts by "last write wins" using each device's clock. A device with a badly wrong clock can win or lose conflicts it should not.
 
 ## Roadmap
@@ -106,6 +118,7 @@ Done:
 - [x] Diet onboarding and exclusions
 - [x] Pantry by location and by food type, with suggested expiry dates
 - [x] Expiry list, tab badge, daily desktop notification
+- [x] Background expiry notifications on Android (WorkManager), built but not yet run on a device
 - [x] Shopping list; bought items move to the pantry
 - [x] Two-tier dish suggestions favouring food about to expire
 - [x] Online recipes (TheMealDB, Spoonacular) with offline own recipes and favourites, clearly badged
@@ -115,8 +128,9 @@ Done:
 Next:
 
 - [ ] Click through every flow on desktop
-- [ ] Run the APK on a real phone (USB debugging) or on a machine with enough memory for the emulator
-- [ ] Background expiry notifications on Android (WorkManager) and iOS
+- [ ] Run the APK on a real phone (USB debugging) or on a machine with enough memory for the emulator, and go through the checklist under [Android](#android)
+- [ ] Expiry notifications on iOS
+- [ ] Choose the reminder time in Settings (fixed at 09:00 on Android)
 - [ ] Try the Spoonacular provider with a real key
 
 Ideas for later:

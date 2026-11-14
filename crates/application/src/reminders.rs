@@ -1,10 +1,28 @@
 use std::sync::Arc;
 
+use chrono::{Days, NaiveDate};
 use larder_domain::ExpiryStatus;
+use serde::Serialize;
 
 use crate::error::AppResult;
 use crate::pantry::PantryService;
-use crate::ports::{Clock, Notifier, SettingsRepository};
+use crate::ports::{Clock, Notifier, ReminderScheduler, SettingsRepository};
+
+/// Title of every expiry reminder.
+pub const REMINDER_TITLE: &str = "Food to use soon";
+
+/// How many days ahead reminders are planned for platforms that deliver them
+/// in the background (Android).
+pub const PLAN_DAYS: u32 = 14;
+
+/// The reminder to show on one day, computed in advance from the pantry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedReminder {
+    /// Day it is for, serialised as `YYYY-MM-DD`.
+    pub on: NaiveDate,
+    pub title: String,
+    pub body: String,
+}
 
 /// Expiry reminders: at most one notification a day, summarising what is
 /// expired or about to be.
@@ -14,6 +32,7 @@ pub struct ReminderService {
     settings: Arc<dyn SettingsRepository>,
     clock: Arc<dyn Clock>,
     notifier: Arc<dyn Notifier>,
+    scheduler: Arc<dyn ReminderScheduler>,
 }
 
 impl ReminderService {
@@ -22,13 +41,46 @@ impl ReminderService {
         settings: Arc<dyn SettingsRepository>,
         clock: Arc<dyn Clock>,
         notifier: Arc<dyn Notifier>,
+        scheduler: Arc<dyn ReminderScheduler>,
     ) -> Self {
         Self {
             pantry,
             settings,
             clock,
             notifier,
+            scheduler,
         }
+    }
+
+    /// The reminders for today and the following `days - 1` days, as the
+    /// pantry stands now. Days with nothing to report are left out.
+    pub fn plan(&self, days: u32) -> AppResult<Vec<PlannedReminder>> {
+        let lead_days = self.settings.load()?.reminder_lead_days;
+        let items = self.pantry.list()?;
+        let today = self.clock.today();
+        Ok((0..days)
+            .filter_map(|offset| today.checked_add_days(Days::new(offset.into())))
+            .filter_map(|day| {
+                let due: Vec<(&str, ExpiryStatus)> = items
+                    .iter()
+                    .map(|item| (item.name.as_str(), item.expiry_status(day, lead_days)))
+                    .filter(|(_, status)| status.needs_attention())
+                    .collect();
+                summary(&due).map(|body| PlannedReminder {
+                    on: day,
+                    title: REMINDER_TITLE.into(),
+                    body,
+                })
+            })
+            .collect())
+    }
+
+    /// Hands the next [`PLAN_DAYS`] of reminders to the platform scheduler.
+    /// Call it whenever the pantry may have changed (start-up, edits, sync).
+    pub fn reschedule(&self) -> AppResult<usize> {
+        let plan = self.plan(PLAN_DAYS)?;
+        self.scheduler.schedule(&plan)?;
+        Ok(plan.len())
     }
 
     /// Sends today's reminder if one is due. Returns whether it was sent.
@@ -47,7 +99,7 @@ impl ReminderService {
         ) else {
             return Ok(false);
         };
-        self.notifier.notify("Food to use soon", &body)?;
+        self.notifier.notify(REMINDER_TITLE, &body)?;
         // Recorded only after a successful notification, so a failure is
         // retried on the next check.
         settings.last_reminder_on = Some(today);
@@ -85,13 +137,16 @@ fn summary(items: &[(&str, ExpiryStatus)]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::pantry::NewPantryItem;
-    use crate::testing::{FixedClock, MemRepo, MemSettings, RecordingNotifier, day};
+    use crate::testing::{
+        FixedClock, MemRepo, MemSettings, RecordingNotifier, RecordingScheduler, day,
+    };
     use larder_domain::{FoodCategory, IngredientCatalogue, PantryItem, StorageLocation, Unit};
 
     struct Fixture {
         reminders: ReminderService,
         pantry: PantryService,
         notifier: Arc<RecordingNotifier>,
+        scheduler: Arc<RecordingScheduler>,
     }
 
     fn fixture(notifier: RecordingNotifier) -> Fixture {
@@ -102,15 +157,18 @@ mod tests {
             Arc::new(IngredientCatalogue::bundled()),
         );
         let notifier = Arc::new(notifier);
+        let scheduler = Arc::new(RecordingScheduler::default());
         Fixture {
             reminders: ReminderService::new(
                 pantry.clone(),
                 Arc::new(MemSettings::default()),
                 clock,
                 notifier.clone(),
+                scheduler.clone(),
             ),
             pantry,
             notifier,
+            scheduler,
         }
     }
 
@@ -176,5 +234,67 @@ mod tests {
             "a expires tomorrow, b expires tomorrow, c expires tomorrow, and 2 more"
         );
         assert_eq!(summary(&[]), None);
+    }
+
+    // Today is day 14; the default lead time is 3 days.
+
+    #[test]
+    fn empty_pantry_plans_nothing() {
+        let f = fixture(RecordingNotifier::default());
+        assert!(f.reminders.plan(PLAN_DAYS).unwrap().is_empty());
+    }
+
+    #[test]
+    fn plan_starts_when_the_item_enters_the_lead_time() {
+        let f = fixture(RecordingNotifier::default());
+        add(&f.pantry, "Yogurt", 20);
+        let plan = f.reminders.plan(PLAN_DAYS).unwrap();
+        // Day 20 minus 3 days of lead time: from day 17 on.
+        assert_eq!(plan.first().unwrap().on, day(17));
+        assert_eq!(plan.first().unwrap().body, "Yogurt expires in 3 days");
+        assert_eq!(plan.first().unwrap().title, REMINDER_TITLE);
+        let on_day = |d| plan.iter().find(|r| r.on == day(d)).unwrap().body.clone();
+        assert_eq!(on_day(20), "Yogurt expires today");
+        assert_eq!(on_day(21), "Yogurt expired yesterday");
+        // Expired food keeps being reported until it is removed.
+        assert_eq!(plan.last().unwrap().on, day(27));
+        assert_eq!(plan.len(), 11);
+    }
+
+    #[test]
+    fn plan_covers_the_requested_days_only() {
+        let f = fixture(RecordingNotifier::default());
+        add(&f.pantry, "Milk", 14);
+        let plan = f.reminders.plan(2).unwrap();
+        assert_eq!(
+            plan.iter().map(|r| r.on).collect::<Vec<_>>(),
+            vec![day(14), day(15)]
+        );
+    }
+
+    #[test]
+    fn plan_lists_every_item_due_that_day() {
+        let f = fixture(RecordingNotifier::default());
+        for name in ["a", "b", "c", "d"] {
+            add(&f.pantry, name, 15);
+        }
+        add(&f.pantry, "later", 25);
+        let plan = f.reminders.plan(1).unwrap();
+        assert_eq!(
+            plan[0].body,
+            "a expires tomorrow, b expires tomorrow, c expires tomorrow, and 1 more"
+        );
+    }
+
+    #[test]
+    fn reschedule_hands_the_plan_to_the_scheduler() {
+        let f = fixture(RecordingNotifier::default());
+        assert_eq!(f.reminders.reschedule().unwrap(), 0);
+        assert_eq!(f.scheduler.last(), Some(vec![]));
+        add(&f.pantry, "Milk", 14);
+        assert_eq!(f.reminders.reschedule().unwrap(), PLAN_DAYS as usize);
+        assert_eq!(f.scheduler.last().unwrap().len(), PLAN_DAYS as usize);
+        // Planning does not count as showing today's reminder.
+        assert!(f.reminders.check_and_notify().unwrap());
     }
 }

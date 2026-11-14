@@ -19,7 +19,7 @@ pub(crate) mod testing;
 pub use error::AppError;
 pub use pantry::{NewPantryItem, PantryService, Suggestion};
 pub use recipes::{OnlineStatus, RecipeDraft, RecipeService, RecommendationResult};
-pub use reminders::ReminderService;
+pub use reminders::{PLAN_DAYS, PlannedReminder, REMINDER_TITLE, ReminderService};
 pub use settings::{RecipeProvider, Session, Settings, SettingsService};
 pub use shopping::ShoppingService;
 pub use sync::{SyncReport, SyncService};

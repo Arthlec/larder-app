@@ -54,22 +54,41 @@ The request and response types of the server's API live in `larder-api-types`, i
 
 For now the dependency is a relative path (`../larder-server/crates/api-types`), so both repositories must be cloned side by side. Once the server is on GitHub it can become a git dependency.
 
-## 9. Expiry reminders: in-app first, system notification where available
+## 9. Expiry reminders: Rust plans them, Android delivers them
 
-The "Use soon" list and the tab badge work on every platform. A system notification is sent once a day on desktop. On Android and iOS the notifier is a stub that reports failure, so the app never claims a reminder was shown when it was not. Background reminders on Android need a WorkManager job written in Kotlin and are on the roadmap.
+The "Use soon" list and the tab badge work on every platform. On desktop a system notification is sent when the app starts, once a day.
 
-## 10. `reqwest` 0.12 with rustls
+On Android, reminders must also arrive when the app is closed. The daily background job is written in Kotlin (WorkManager) and does not run any Rust: starting the Dioxus library outside its activity is not something Dioxus supports or documents. Instead, whenever the app is open and the data changes (start-up, edits, sync), Rust computes the reminder text for each of the next 14 days and hands the list to Kotlin, which stores it. The job, at 09:00, shows that day's entry. The diet, expiry rules and wording therefore stay in Rust, with tests, and the Kotlin side only stores and displays text.
+
+**Cost.** Food added on another phone of the household is covered only after this phone's next sync, and nothing is planned beyond 14 days if the app is not opened.
+
+**Rejected.** Loading the Rust library from the job (uncertain start-up, a second copy of the database logic running in the background); `AlarmManager` with exact alarms (needs an extra permission on Android 12+ and is not kept across reboots without more code; WorkManager handles both).
+
+On iOS the notifier is still a stub that reports failure, so the app never claims a reminder was shown when it was not.
+
+## 10. Kotlin through `manganis::ffi`
+
+Dioxus 0.7 lets an app declare a Kotlin class in an `extern "Kotlin"` block; `dx build --android` then copies the Gradle library next to it into the generated project and merges its manifest. That keeps the Kotlin in this repository and needs no fork of the Dioxus templates.
+
+Two workarounds for version 0.7.10, both commented in `crates/app/src/android.rs`:
+
+- The constructor the macro generates looks the class up with `FindClass`, which on a thread started from Rust only sees Android's own classes. The object is created through the activity's class loader instead.
+- A `bool` return value generates code that does not compile, so `notifyNow` returns `1` or `0`.
+
+WorkManager is pinned to 2.9.x because dx builds against Android SDK 34 and WorkManager 2.10 requires 35.
+
+## 11. `reqwest` 0.12 with rustls
 
 rustls avoids cross-compiling OpenSSL for Android, and version 0.12 bundles its own root certificates, which avoids depending on the platform certificate store through JNI.
 
-## 11. English only, for now
+## 12. English only, for now
 
 All user-facing text lives in the UI crate (plus a few labels on domain enums), so adding translations later does not touch the business rules.
 
-## 12. No Python
+## 13. No Python
 
 Python was a stated preference "where relevant". Once the server moved to Rust it had no natural place, and adding it only to have it would have meant a second toolchain for no benefit.
 
-## 13. MIT license
+## 14. MIT license
 
 Chosen by the project owner.

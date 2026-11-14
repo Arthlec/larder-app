@@ -38,3 +38,31 @@ jobs:
       - name: Test
         working-directory: larder-app
         run: cargo test --workspace --no-default-features
+
+  # Lints the Android-only code (JNI bridge to the Kotlin reminders plugin).
+  # Building the APK itself needs dioxus-cli and Gradle and is done locally.
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: larder-app
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/larder-server
+          path: larder-server
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: larder-app
+      - name: Clippy (Android)
+        working-directory: larder-app
+        run: |
+          NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android28-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          cargo clippy -p larder --no-default-features --features mobile \
+            --target aarch64-linux-android -- -D warnings

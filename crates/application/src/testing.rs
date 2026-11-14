@@ -9,6 +9,7 @@ use larder_domain::{Id, PantryItem, Recipe, ShoppingItem};
 
 use crate::error::{AppError, AppResult};
 use crate::ports::*;
+use crate::reminders::PlannedReminder;
 use crate::settings::{Session, Settings};
 
 pub fn day(d: u32) -> NaiveDate {
@@ -116,6 +117,23 @@ impl Notifier for RecordingNotifier {
             return Err(AppError::Storage("notifications unavailable".into()));
         }
         self.sent.lock().unwrap().push((title.into(), body.into()));
+        Ok(())
+    }
+}
+
+/// Remembers the last plan it was given.
+#[derive(Default)]
+pub struct RecordingScheduler(Mutex<Option<Vec<PlannedReminder>>>);
+
+impl RecordingScheduler {
+    pub fn last(&self) -> Option<Vec<PlannedReminder>> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl ReminderScheduler for RecordingScheduler {
+    fn schedule(&self, plan: &[PlannedReminder]) -> AppResult<()> {
+        *self.0.lock().unwrap() = Some(plan.to_vec());
         Ok(())
     }
 }
