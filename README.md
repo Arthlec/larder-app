@@ -25,7 +25,7 @@ This is the app. Household sharing needs the companion server, [`larder-server`]
 | TheMealDB provider | Verified against the live API |
 | Spoonacular provider | Written from the API documentation, tested with hand-written responses only: not yet tried with a real key |
 | UI on desktop | Runs. Every screen was checked visually with demo data; buttons and forms have not been clicked through yet |
-| Android build | A debug APK builds (`dx build --android`, needs JDK 21: Gradle rejects newer Java). **Not yet installed or run on a device or emulator** |
+| Android build | A debug APK builds and installs on an Android 14 emulator (`dx build --android`, needs JDK 21: Gradle rejects newer Java). **It has never been seen running**: the emulator was killed for lack of memory on the 8 GB development machine each time the app was launched, before a screen could be captured |
 | Notifications on Android/iOS | Not implemented; the in-app "Use soon" list and tab badge work everywhere |
 
 ## Run it
@@ -115,7 +115,7 @@ Done:
 Next:
 
 - [ ] Click through every flow on desktop
-- [ ] Install and test the APK on a device
+- [ ] Run the APK on a real phone (USB debugging) or on a machine with enough memory for the emulator
 - [ ] Background expiry notifications on Android (WorkManager) and iOS
 - [ ] Try the Spoonacular provider with a real key
 
