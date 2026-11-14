@@ -80,6 +80,12 @@ enum Tab {
     Settings,
 }
 
+/// Development aid: `LARDER_START_TAB=shopping|recipes|saved|settings` opens
+/// the app on that screen ("saved" is the saved-recipes view).
+pub fn start_tab() -> String {
+    std::env::var("LARDER_START_TAB").unwrap_or_default()
+}
+
 #[component]
 pub fn App() -> Element {
     let _ = REV();
@@ -103,7 +109,12 @@ pub fn App() -> Element {
 
 #[component]
 fn Shell() -> Element {
-    let mut tab = use_signal(|| Tab::Pantry);
+    let mut tab = use_signal(|| match start_tab().as_str() {
+        "shopping" => Tab::Shopping,
+        "recipes" | "saved" => Tab::Recipes,
+        "settings" => Tab::Settings,
+        _ => Tab::Pantry,
+    });
 
     // Once per launch: today's expiry reminder, and a first sync.
     use_hook(|| {

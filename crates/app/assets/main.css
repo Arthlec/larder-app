@@ -1,4 +1,6 @@
 :root {
+  /* Lets native controls (dropdowns, checkboxes, date pickers) follow the theme. */
+  color-scheme: light dark;
   --bg: #f6f4ef;
   --surface: #ffffff;
   --text: #1f2421;
@@ -112,6 +114,18 @@ input, select, textarea {
 }
 input[type="checkbox"] { width: 22px; min-height: 22px; height: 22px; margin: 0; accent-color: var(--accent); }
 textarea { resize: vertical; }
+/* The native dropdown ignores colours in some WebViews: draw it ourselves. */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 30px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 17px) 50%, calc(100% - 11px) 50%;
+  background-size: 6px 6px;
+  background-repeat: no-repeat;
+}
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .addline { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .addline input, .addline select { margin-top: 0; }

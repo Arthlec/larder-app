@@ -13,7 +13,13 @@ enum View {
 
 #[component]
 pub fn RecipesScreen() -> Element {
-    let mut view = use_signal(|| View::Suggestions);
+    let mut view = use_signal(|| {
+        if super::start_tab() == "saved" {
+            View::Mine
+        } else {
+            View::Suggestions
+        }
+    });
     rsx! {
         header { class: "bar",
             h1 { "Recipes" }

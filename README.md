@@ -24,8 +24,8 @@ This is the app. Household sharing needs the companion server, [`larder-server`]
 | Sync against a real server | Verified end to end with two simulated devices |
 | TheMealDB provider | Verified against the live API |
 | Spoonacular provider | Written from the API documentation, tested with hand-written responses only: not yet tried with a real key |
-| UI | Written and type-checked. **Not yet run**: the machine it was written on lacks the WebView library, so no screen has been seen or clicked |
-| Android build | **Not done yet.** Needs the Android SDK/NDK and `dioxus-cli`; see [Android](#android) |
+| UI on desktop | Runs. Every screen was checked visually with demo data; buttons and forms have not been clicked through yet |
+| Android build | A debug APK builds (`dx build --android`, needs JDK 21: Gradle rejects newer Java). **Not yet installed or run on a device or emulator** |
 | Notifications on Android/iOS | Not implemented; the in-app "Use soon" list and tab badge work everywhere |
 
 ## Run it
@@ -67,14 +67,14 @@ Data is stored in `~/.local/share/larder/larder.db` (override with `LARDER_DATA_
 
 ### Android
 
-Not set up yet. The intended steps:
+A debug APK builds with these steps; it has not been run on a device yet:
 
 ```sh
 cargo install dioxus-cli
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 # Install the Android SDK and NDK, then set ANDROID_HOME and ANDROID_NDK_HOME
 cd crates/app
-dx serve --platform android
+JAVA_HOME=/path/to/jdk-21 dx build --android --target aarch64-linux-android
 ```
 
 Things to check on the first Android build: the database path in `crates/app/src/services.rs` (it assumes the app's private files directory for the identifier in `Dioxus.toml`), and the `INTERNET` permission.
@@ -114,8 +114,8 @@ Done:
 
 Next:
 
-- [ ] Run and polish the UI on desktop
-- [ ] Android build and on-device test
+- [ ] Click through every flow on desktop
+- [ ] Install and test the APK on a device
 - [ ] Background expiry notifications on Android (WorkManager) and iOS
 - [ ] Try the Spoonacular provider with a real key
 
