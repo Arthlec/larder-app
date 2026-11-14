@@ -4,7 +4,7 @@ A kitchen app: keep a shopping list, track what is in your fridge and cupboards,
 
 Written entirely in Rust with [Dioxus](https://dioxuslabs.com). Targets Android first; the same code builds for desktop and is kept open for iOS.
 
-This is the app. Household sharing needs the companion server, [`larder-server`](../larder-server), which is a separate repository.
+This is the app. Household sharing needs the companion server, [`larder-server`](https://github.com/Arthlec/larder-server), which is a separate repository.
 
 ## What it does
 
