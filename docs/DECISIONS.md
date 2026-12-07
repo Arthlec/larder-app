@@ -58,7 +58,7 @@ Saving an online recipe stores the whole recipe locally, not a link. It is there
 
 The request and response types of the server's API live in `larder-api-types`, in the server repository, and the app depends on it. If one side changes the API, the other stops compiling.
 
-The app takes the crate as a git dependency pinned to a tag of the server repository (`tag = "v0.2.0"` in `Cargo.toml`). The app then builds from a lone clone, its CI does not need the server, and each app commit records which contract version it was built against. A change on the server side cannot break the app until the app chooses to upgrade.
+The app takes the crate as a git dependency pinned to a tag of the server repository (`tag = "v0.3.0"` in `Cargo.toml`). The app then builds from a lone clone, its CI does not need the server, and each app commit records which contract version it was built against. A change on the server side cannot break the app until the app chooses to upgrade.
 
 Upgrading the contract: change `crates/api-types` in the server, push a new tag, bump the tag in the app's `Cargo.toml`, and fix whatever stops compiling. During such work a local, git-ignored `.cargo/config.toml` can patch the dependency to `../larder-server/crates/api-types` (see the README).
 
