@@ -88,16 +88,43 @@ pub struct SyncRecord {
 pub trait SyncStore: Send + Sync {
     /// Rows modified locally and not yet acknowledged by the server.
     fn pending(&self) -> AppResult<Vec<SyncRecord>>;
-    /// Called once the server has accepted `records`.
-    fn mark_pushed(&self, records: &[SyncRecord]) -> AppResult<()>;
-    /// Applies remote rows, last write wins. Returns how many changed
-    /// local data.
-    fn apply_remote(&self, records: &[SyncRecord]) -> AppResult<usize>;
+    /// Called once the server has answered a push of `sent`. Each row
+    /// still as it was sent stops being pending, and where the server
+    /// answered with a version of its own (`superseded`), the row becomes
+    /// that version whatever its date: the server has spoken, and no pull
+    /// would bring that version again. A row edited since it was sent is
+    /// left alone and stays pending.
+    fn mark_pushed(&self, sent: &[SyncRecord], superseded: &[SyncRecord]) -> AppResult<Applied>;
+    /// Applies remote rows, last write wins, and records `cursor` as the
+    /// place to pull from next: both or neither.
+    fn apply_remote(&self, records: &[SyncRecord], cursor: i64) -> AppResult<Applied>;
     fn cursor(&self) -> AppResult<i64>;
-    fn set_cursor(&self, cursor: i64) -> AppResult<()>;
-    /// Marks every row as pending and resets the cursor. Used when joining a
-    /// household so existing local data is uploaded.
+    /// The name of the server database the cursor belongs to, once known.
+    fn generation(&self) -> AppResult<Option<String>>;
+    fn set_generation(&self, generation: &str) -> AppResult<()>;
+    /// Marks every row as pending, rewinds the cursor and forgets the
+    /// generation. Used when joining a household, so that existing local
+    /// data is uploaded, and when the server turns out to be another
+    /// database than the one synced with before.
     fn reset(&self) -> AppResult<()>;
+}
+
+/// What became of a list of records from the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Applied {
+    /// How many changed local data.
+    pub changed: usize,
+    /// How many this version of the app cannot read (written by a newer
+    /// one) and left aside.
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PushResult {
+    /// Records the server stored as sent.
+    pub accepted: usize,
+    /// The server's version of each of the others.
+    pub superseded: Vec<SyncRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +137,10 @@ pub struct Household {
 pub struct PullResult {
     pub records: Vec<SyncRecord>,
     pub cursor: i64,
+    /// Names the server's database; empty from a server that does not say.
+    pub generation: String,
+    /// The highest change number the server has given out.
+    pub latest: i64,
 }
 
 /// Where the server is and which certificate to expect from it.
@@ -166,6 +197,6 @@ pub trait ServerGateway: Send + Sync {
     async fn household(&self, session: &Session) -> AppResult<Option<Household>>;
     async fn create_household(&self, session: &Session, name: &str) -> AppResult<Household>;
     async fn join_household(&self, session: &Session, invite_code: &str) -> AppResult<Household>;
-    async fn push(&self, session: &Session, records: &[SyncRecord]) -> AppResult<()>;
+    async fn push(&self, session: &Session, records: &[SyncRecord]) -> AppResult<PushResult>;
     async fn pull(&self, session: &Session, cursor: i64) -> AppResult<PullResult>;
 }

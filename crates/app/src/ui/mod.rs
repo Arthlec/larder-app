@@ -5,8 +5,10 @@ mod settings;
 mod shopping;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dioxus::prelude::*;
+use larder_application::SyncReport;
 use larder_application::error::{AppError, AppResult};
 
 use crate::services::svc;
@@ -41,7 +43,28 @@ pub fn run<T>(result: AppResult<T>) -> Option<T> {
     }
 }
 
+/// A sync is running.
+static SYNCING: AtomicBool = AtomicBool::new(false);
+/// Something changed while it ran: sync once more when it ends.
+static SYNC_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// What a finished sync is worth telling.
+fn sync_summary(result: &SyncReport) -> String {
+    let mut text = format!("Synced: {} sent, {} received", result.pushed, result.pulled);
+    if result.skipped > 0 {
+        text.push_str(&format!(
+            ". {} item(s) need a newer version of the app and were left aside",
+            result.skipped
+        ));
+    }
+    text
+}
+
 /// Syncs with the household server if this device is set up for it.
+///
+/// One sync at a time: every edit asks for one, and two running together
+/// would send the same rows twice and move the cursor under each other.
+/// A request made while one runs is kept, and served when it ends.
 pub fn sync_in_background(report: bool) {
     let ready = svc()
         .sync
@@ -52,31 +75,49 @@ pub fn sync_in_background(report: bool) {
     if !ready {
         return;
     }
+    if SYNCING.swap(true, Ordering::SeqCst) {
+        SYNC_AGAIN.store(true, Ordering::SeqCst);
+        if report {
+            notice("A sync is already running");
+        }
+        return;
+    }
     spawn(async move {
-        match svc().sync.sync().await {
-            Ok(result) => {
-                if result.pulled > 0 {
-                    changed();
-                }
-                if report {
-                    notice(format!(
-                        "Synced: {} sent, {} received",
-                        result.pushed, result.pulled
-                    ));
-                }
+        let mut report = report;
+        loop {
+            sync_once(report).await;
+            if !SYNC_AGAIN.swap(false, Ordering::SeqCst) {
+                break;
             }
-            // Shown even for a background sync: the user has to act.
-            Err(e @ (AppError::SessionExpired | AppError::CertificateChanged)) => {
+            report = false;
+        }
+        SYNCING.store(false, Ordering::SeqCst);
+    });
+}
+
+async fn sync_once(report: bool) {
+    match svc().sync.sync().await {
+        Ok(result) => {
+            if result.pulled > 0 {
                 changed();
-                notice(e.to_string());
             }
-            Err(e) => {
-                if report {
-                    notice(format!("Sync failed: {e}"));
-                }
+            if report || result.skipped > 0 {
+                notice(sync_summary(&result));
             }
         }
-    });
+        // Shown even for a background sync: the user has to act.
+        Err(e @ (AppError::SessionExpired | AppError::CertificateChanged)) => {
+            changed();
+            notice(e.to_string());
+        }
+        Err(e) => {
+            // A sync that failed half-way may still have received changes.
+            changed();
+            if report {
+                notice(format!("Sync failed: {e}"));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

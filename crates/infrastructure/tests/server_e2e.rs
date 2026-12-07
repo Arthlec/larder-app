@@ -26,13 +26,33 @@ struct Device {
 }
 
 fn device() -> Device {
-    let db = Database::in_memory().unwrap();
-    let sync = SyncService::new(
-        Arc::new(db.sync_store()),
-        Arc::new(HttpServerGateway::new()),
-        Arc::new(db.settings()),
-    );
-    Device { db, sync }
+    Device::over(Database::in_memory().unwrap())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+impl Device {
+    fn with_clock_behind_by(ms: i64) -> Self {
+        Self::over(
+            Database::in_memory()
+                .unwrap()
+                .with_clock(move || now_ms() - ms),
+        )
+    }
+
+    fn over(db: Database) -> Self {
+        let sync = SyncService::new(
+            Arc::new(db.sync_store()),
+            Arc::new(HttpServerGateway::new()),
+            Arc::new(db.settings()),
+        );
+        Device { db, sync }
+    }
 }
 
 #[tokio::test]
@@ -150,6 +170,39 @@ async fn two_devices_share_pantry_shopping_list_and_recipes() {
     phone.sync.sync().await.unwrap();
     assert_eq!(phone.db.recipes().list().unwrap().len(), 2);
     assert!(phone.db.pantry().list().unwrap().is_empty());
+
+    // A device whose clock is an hour behind edits the eggs after Bob
+    // changed them again. Its edit is dated before Bob's and loses; the
+    // device must end with Bob's version, not keep its own for good.
+    let slow = Device::with_clock_behind_by(60 * 60 * 1000);
+    slow.sync
+        .sign_in(&url, pin, &ana_name, "correct horse", false)
+        .await
+        .unwrap();
+    slow.sync.sync().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let mut a_dozen = eggs.clone();
+    a_dozen.checked = true;
+    a_dozen.quantity = 12.0;
+    bob.db.shopping().save(&a_dozen).unwrap();
+    assert_eq!(bob.sync.sync().await.unwrap().pushed, 1);
+    let mut three = eggs.clone();
+    three.quantity = 3.0;
+    slow.db.shopping().save(&three).unwrap();
+    let report = slow.sync.sync().await.unwrap();
+    assert_eq!((report.pushed, report.pulled), (0, 1));
+    assert_eq!(
+        slow.db.shopping().list().unwrap(),
+        std::slice::from_ref(&a_dozen)
+    );
+    ana.sync.sync().await.unwrap();
+    assert_eq!(ana.db.shopping().list().unwrap(), [a_dozen]);
+    // Its next edit of that row is dated after the version it now has, so
+    // it wins like anyone else's would.
+    slow.db.shopping().save(&three).unwrap();
+    assert_eq!(slow.sync.sync().await.unwrap().pushed, 1);
+    bob.sync.sync().await.unwrap();
+    assert_eq!(bob.db.shopping().list().unwrap(), [three]);
 
     // Wrong password and bad invite codes are refused with clear errors.
     let stranger = device();

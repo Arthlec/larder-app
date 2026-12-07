@@ -48,7 +48,9 @@ Saving an online recipe stores the whole recipe locally, not a link. It is there
 
 **Why.** Rows are small and independent (one pantry item, one list line). When two people edit the same row at once, keeping the later edit is what people expect, and the logic is simple enough to test exhaustively.
 
-**Cost.** It trusts device clocks. A phone whose clock is far off can overwrite newer changes.
+**Cost.** It trusts device clocks. A phone whose clock is far off can overwrite newer changes. Three things bound the damage: a local edit is always dated after the version it replaces, so a slow clock does not make an edit lose against what the device has already seen; the server dates no record more than a day ahead of its own clock; and a device whose edit lost is given the winning version in the answer to its push, so every device ends with the same data. In the first version a losing device kept its own version for good.
+
+**A record the app cannot read** (written by a newer version: a new unit, a new field value) is left aside and counted, and the user is told. It is not fetched again by itself after an update of the app; signing out and in again fetches everything.
 
 **Rejected.** CRDTs: they solve concurrent edits to shared structures, which a shopping list does not have, at a large cost in complexity.
 

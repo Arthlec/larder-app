@@ -324,7 +324,8 @@ impl<T: Stored> Repository<T> for SqliteRepo<T> {
             .conn()
             .execute(
                 &format!(
-                    "UPDATE {} SET deleted = 1, dirty = 1, updated_at = ?2
+                    "UPDATE {} SET deleted = 1, dirty = 1,
+                        updated_at = MAX(?2, updated_at + 1)
                      WHERE id = ?1 AND deleted = 0",
                     T::TABLE
                 ),

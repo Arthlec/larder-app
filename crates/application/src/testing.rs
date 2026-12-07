@@ -184,20 +184,38 @@ impl CatalogSelector for Arc<FakeCatalog> {
     }
 }
 
+/// What [`MemSyncStore`] takes for a payload written by a newer app.
+pub const UNREADABLE: &str = "from a newer app";
+
+/// The synced rows of a device, with the rules of the real store: last
+/// write wins on pull, a row edited since it was sent stays pending.
 #[derive(Default)]
 pub struct MemSyncStore {
-    pending: Mutex<Vec<SyncRecord>>,
-    applied: Mutex<Vec<SyncRecord>>,
+    /// Each row and whether it is pending.
+    rows: Mutex<Vec<(SyncRecord, bool)>>,
     cursor: Mutex<i64>,
+    generation: Mutex<Option<String>>,
     reset: Mutex<bool>,
 }
 
 impl MemSyncStore {
+    /// A local edit: the row becomes `record` and is pending.
     pub fn add_pending(&self, record: SyncRecord) {
-        self.pending.lock().unwrap().push(record);
+        let mut rows = self.rows.lock().unwrap();
+        rows.retain(|(r, _)| (r.kind, r.id) != (record.kind, record.id));
+        rows.push((record, true));
     }
+    /// Rows that are not pending.
     pub fn applied(&self) -> Vec<SyncRecord> {
-        self.applied.lock().unwrap().clone()
+        let rows = self.rows.lock().unwrap();
+        rows.iter()
+            .filter(|(_, d)| !d)
+            .map(|(r, _)| r.clone())
+            .collect()
+    }
+    pub fn rows(&self) -> Vec<SyncRecord> {
+        let rows = self.rows.lock().unwrap();
+        rows.iter().map(|(r, _)| r.clone()).collect()
     }
     pub fn was_reset(&self) -> bool {
         *self.reset.lock().unwrap()
@@ -209,39 +227,89 @@ impl MemSyncStore {
 
 impl SyncStore for MemSyncStore {
     fn pending(&self) -> AppResult<Vec<SyncRecord>> {
-        Ok(self.pending.lock().unwrap().clone())
+        let rows = self.rows.lock().unwrap();
+        Ok(rows
+            .iter()
+            .filter(|(_, d)| *d)
+            .map(|(r, _)| r.clone())
+            .collect())
     }
-    fn mark_pushed(&self, records: &[SyncRecord]) -> AppResult<()> {
-        self.pending
-            .lock()
-            .unwrap()
-            .retain(|r| !records.contains(r));
-        Ok(())
+    fn mark_pushed(&self, sent: &[SyncRecord], superseded: &[SyncRecord]) -> AppResult<Applied> {
+        let mut applied = Applied::default();
+        for (row, dirty) in self.rows.lock().unwrap().iter_mut() {
+            if !sent.contains(row) {
+                continue;
+            }
+            *dirty = false;
+            let theirs = superseded
+                .iter()
+                .find(|r| (r.kind, r.id) == (row.kind, row.id));
+            match theirs {
+                Some(theirs) if theirs.payload == UNREADABLE => applied.skipped += 1,
+                Some(theirs) if theirs != row => {
+                    *row = theirs.clone();
+                    applied.changed += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(applied)
     }
-    fn apply_remote(&self, records: &[SyncRecord]) -> AppResult<usize> {
-        self.applied.lock().unwrap().extend_from_slice(records);
-        Ok(records.len())
+    fn apply_remote(&self, records: &[SyncRecord], cursor: i64) -> AppResult<Applied> {
+        let mut rows = self.rows.lock().unwrap();
+        let mut applied = Applied::default();
+        for record in records {
+            if record.payload == UNREADABLE {
+                applied.skipped += 1;
+                continue;
+            }
+            let local = rows
+                .iter()
+                .position(|(r, _)| (r.kind, r.id) == (record.kind, record.id));
+            match local {
+                Some(i) if rows[i].0.updated_at >= record.updated_at => continue,
+                Some(i) => rows[i] = (record.clone(), false),
+                None => rows.push((record.clone(), false)),
+            }
+            applied.changed += 1;
+        }
+        *self.cursor.lock().unwrap() = cursor;
+        Ok(applied)
     }
     fn cursor(&self) -> AppResult<i64> {
         Ok(*self.cursor.lock().unwrap())
     }
-    fn set_cursor(&self, cursor: i64) -> AppResult<()> {
-        *self.cursor.lock().unwrap() = cursor;
+    fn generation(&self) -> AppResult<Option<String>> {
+        Ok(self.generation.lock().unwrap().clone())
+    }
+    fn set_generation(&self, generation: &str) -> AppResult<()> {
+        *self.generation.lock().unwrap() = Some(generation.into());
         Ok(())
     }
     fn reset(&self) -> AppResult<()> {
+        for (_, dirty) in self.rows.lock().unwrap().iter_mut() {
+            *dirty = true;
+        }
         *self.reset.lock().unwrap() = true;
         *self.cursor.lock().unwrap() = 0;
+        *self.generation.lock().unwrap() = None;
         Ok(())
     }
 }
 
-/// A minimal household server: one household, sequence-numbered records.
+/// A minimal household server: one household, and records kept by the
+/// rules of the real one (the newest version of each wins and gets the
+/// next change number; a push is told what it lost against).
 pub struct FakeServer {
     users: Mutex<HashMap<String, String>>,
     household: Mutex<Option<Household>>,
     members: Mutex<Vec<String>>,
-    records: Mutex<Vec<SyncRecord>>,
+    /// Change number and record, one per (kind, id).
+    records: Mutex<Vec<(i64, SyncRecord)>>,
+    latest: Mutex<i64>,
+    generation: Mutex<String>,
+    failing_pushes: Mutex<bool>,
+    me_broken: Mutex<bool>,
     page_size: Mutex<usize>,
     offline: Mutex<bool>,
     push_sizes: Mutex<Vec<usize>>,
@@ -259,6 +327,10 @@ impl Default for FakeServer {
             household: Mutex::default(),
             members: Mutex::default(),
             records: Mutex::default(),
+            latest: Mutex::new(0),
+            generation: Mutex::new("first".into()),
+            failing_pushes: Mutex::new(false),
+            me_broken: Mutex::new(false),
             page_size: Mutex::new(1000),
             offline: Mutex::new(false),
             push_sizes: Mutex::default(),
@@ -273,13 +345,57 @@ impl Default for FakeServer {
 
 impl FakeServer {
     pub fn stored(&self) -> Vec<SyncRecord> {
-        self.records.lock().unwrap().clone()
+        let mut records = self.records.lock().unwrap().clone();
+        records.sort_by_key(|(seq, _)| *seq);
+        records.into_iter().map(|(_, r)| r).collect()
+    }
+    /// Stores `record` if it is newer than the stored version. Returns
+    /// that version otherwise.
+    fn store(&self, record: &SyncRecord) -> Option<SyncRecord> {
+        let mut records = self.records.lock().unwrap();
+        let existing = records
+            .iter()
+            .position(|(_, r)| (r.kind, r.id) == (record.kind, record.id));
+        if let Some(i) = existing {
+            if records[i].1.updated_at >= record.updated_at {
+                return Some(records[i].1.clone());
+            }
+            records.remove(i);
+        }
+        let mut latest = self.latest.lock().unwrap();
+        *latest += 1;
+        records.push((*latest, record.clone()));
+        None
+    }
+    /// The server goes back to an empty backup, as a restore would.
+    pub fn restore_empty_backup(&self) {
+        self.records.lock().unwrap().clear();
+        *self.latest.lock().unwrap() = 0;
+        *self.generation.lock().unwrap() = "restored".into();
+    }
+    /// Pushes are refused from now on; everything else works.
+    pub fn refuse_pushes(&self) {
+        *self.failing_pushes.lock().unwrap() = true;
+    }
+    /// The account joins the household without this device knowing: from
+    /// another device, or in a request whose answer was lost.
+    pub fn join_behind_the_back_of(&self, username: &str) {
+        *self.household.lock().unwrap() = Some(Household {
+            name: "Home".into(),
+            invite_code: "INVITE1".into(),
+        });
+        self.members.lock().unwrap().push(username.into());
+    }
+    /// `/me` fails from now on; everything else works.
+    pub fn break_me(&self) {
+        *self.me_broken.lock().unwrap() = true;
     }
     pub fn push_sizes(&self) -> Vec<usize> {
         self.push_sizes.lock().unwrap().clone()
     }
+    /// A change made by another device.
     pub fn seed(&self, record: SyncRecord) {
-        self.records.lock().unwrap().push(record);
+        self.store(&record);
     }
     pub fn set_page_size(&self, size: usize) {
         *self.page_size.lock().unwrap() = size;
@@ -375,6 +491,9 @@ impl ServerGateway for FakeServer {
     }
     async fn household(&self, session: &Session) -> AppResult<Option<Household>> {
         self.check_session(session)?;
+        if *self.me_broken.lock().unwrap() {
+            return Err(AppError::Remote("server error".into()));
+        }
         if self.members.lock().unwrap().contains(&session.username) {
             Ok(self.household.lock().unwrap().clone())
         } else {
@@ -383,6 +502,9 @@ impl ServerGateway for FakeServer {
     }
     async fn create_household(&self, session: &Session, name: &str) -> AppResult<Household> {
         self.check_session(session)?;
+        if self.members.lock().unwrap().contains(&session.username) {
+            return Err(AppError::Conflict("already in a household".into()));
+        }
         let household = Household {
             name: name.into(),
             invite_code: "INVITE1".into(),
@@ -393,6 +515,9 @@ impl ServerGateway for FakeServer {
     }
     async fn join_household(&self, session: &Session, invite_code: &str) -> AppResult<Household> {
         self.check_session(session)?;
+        if self.members.lock().unwrap().contains(&session.username) {
+            return Err(AppError::Conflict("already in a household".into()));
+        }
         match self.household.lock().unwrap().clone() {
             Some(h) if h.invite_code == invite_code => {
                 self.members.lock().unwrap().push(session.username.clone());
@@ -401,21 +526,35 @@ impl ServerGateway for FakeServer {
             _ => Err(AppError::Remote("unknown invite code".into())),
         }
     }
-    async fn push(&self, session: &Session, records: &[SyncRecord]) -> AppResult<()> {
+    async fn push(&self, session: &Session, records: &[SyncRecord]) -> AppResult<PushResult> {
         self.check_session(session)?;
+        if *self.failing_pushes.lock().unwrap() {
+            return Err(AppError::Remote("push refused".into()));
+        }
         self.push_sizes.lock().unwrap().push(records.len());
-        self.records.lock().unwrap().extend_from_slice(records);
-        Ok(())
+        let superseded: Vec<SyncRecord> = records.iter().filter_map(|r| self.store(r)).collect();
+        Ok(PushResult {
+            accepted: records.len() - superseded.len(),
+            superseded,
+        })
     }
     async fn pull(&self, session: &Session, cursor: i64) -> AppResult<PullResult> {
         self.check_session(session)?;
-        let all = self.records.lock().unwrap();
-        let size = *self.page_size.lock().unwrap();
-        let start = (cursor as usize).min(all.len());
-        let end = (start + size).min(all.len());
+        let mut after: Vec<(i64, SyncRecord)> = self
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(seq, _)| *seq > cursor)
+            .cloned()
+            .collect();
+        after.sort_by_key(|(seq, _)| *seq);
+        after.truncate(*self.page_size.lock().unwrap());
         Ok(PullResult {
-            records: all[start..end].to_vec(),
-            cursor: end as i64,
+            cursor: after.last().map_or(cursor, |(seq, _)| *seq),
+            records: after.into_iter().map(|(_, r)| r).collect(),
+            generation: self.generation.lock().unwrap().clone(),
+            latest: *self.latest.lock().unwrap(),
         })
     }
 }

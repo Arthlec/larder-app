@@ -119,7 +119,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit and [doc
 - Suggestions compare ingredient *presence*, not quantities: having one egg counts as having eggs.
 - Ingredient names are matched through a bundled catalogue of about 160 common ingredients with aliases. An ingredient the catalogue does not know still matches by name, but its diet compatibility cannot be checked; such recipes are flagged rather than hidden.
 - On Android, background reminders are planned 14 days ahead from what this phone knows. Food added on another phone of the household is covered after this phone's next sync; if the app is not opened for 14 days, reminders stop.
-- Sync resolves conflicts by "last write wins" using each device's clock. A device with a badly wrong clock can win or lose conflicts it should not.
+- Sync resolves conflicts by "last write wins" using each device's clock. A device with a badly wrong clock can win or lose conflicts it should not; every device still ends with the same data.
+- Items written by a newer version of the app that this one cannot read are left aside (the app says how many). After updating the app, sign out and in again to fetch them.
+- Deleted items are kept as hidden markers for sync and never purged.
+- Signing out leaves the data on the device; the next account signed in on it sends that data to its own household.
 - The server's certificate is trusted on first use: the fingerprint check at the first sign-in is what protects against someone intercepting the connection. Skipping it defeats the protection.
 - Losing the database key (restoring the app's files on another phone, resetting the Android Keystore) makes local data unreadable. What was shared with the household comes back by signing in again.
 

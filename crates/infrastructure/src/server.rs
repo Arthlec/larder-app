@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use larder_api_types as api;
 use larder_application::error::{AppError, AppResult};
 use larder_application::ports::{
-    EntityKind, Household, Probe, PullResult, ServerAddress, ServerGateway, SyncRecord,
+    EntityKind, Household, Probe, PullResult, PushResult, ServerAddress, ServerGateway, SyncRecord,
 };
 use larder_application::settings::Session;
 use serde::Serialize;
@@ -94,7 +94,10 @@ impl HttpServerGateway {
             .map(|e| e.error)
             .unwrap_or_else(|_| format!("server answered with status {}", status.as_u16()));
         Err(match status.as_u16() {
-            401 | 403 => AppError::Unauthorized(message),
+            // Only 401 says the session is over. 403 is a refusal that
+            // signing in again would not change (registration closed).
+            401 => AppError::Unauthorized(message),
+            409 => AppError::Conflict(message),
             429 => AppError::TooManyAttempts(message),
             _ => AppError::Remote(message),
         })
@@ -148,6 +151,16 @@ fn from_dto(kind: api::EntityKind) -> EntityKind {
         api::EntityKind::PantryItem => EntityKind::PantryItem,
         api::EntityKind::ShoppingItem => EntityKind::ShoppingItem,
         api::EntityKind::Recipe => EntityKind::Recipe,
+    }
+}
+
+fn from_record(dto: api::SyncRecordDto) -> SyncRecord {
+    SyncRecord {
+        kind: from_dto(dto.kind),
+        id: dto.id,
+        updated_at: dto.updated_at,
+        deleted: dto.deleted,
+        payload: dto.payload,
     }
 }
 
@@ -241,7 +254,7 @@ impl ServerGateway for HttpServerGateway {
         .map(household)
     }
 
-    async fn push(&self, session: &Session, records: &[SyncRecord]) -> AppResult<()> {
+    async fn push(&self, session: &Session, records: &[SyncRecord]) -> AppResult<PushResult> {
         let body = api::PushRequest {
             records: records
                 .iter()
@@ -254,7 +267,7 @@ impl ServerGateway for HttpServerGateway {
                 })
                 .collect(),
         };
-        let _: api::PushResponse = self
+        let response: api::PushResponse = self
             .post(
                 self.for_session(session)?,
                 format!("{}/sync/push", session.server_url),
@@ -262,7 +275,10 @@ impl ServerGateway for HttpServerGateway {
                 &body,
             )
             .await?;
-        Ok(())
+        Ok(PushResult {
+            accepted: response.accepted,
+            superseded: response.superseded.into_iter().map(from_record).collect(),
+        })
     }
 
     async fn pull(&self, session: &Session, cursor: i64) -> AppResult<PullResult> {
@@ -273,18 +289,10 @@ impl ServerGateway for HttpServerGateway {
             .bearer_auth(&session.token);
         let response: api::PullResponse = self.send(request).await?;
         Ok(PullResult {
-            records: response
-                .records
-                .into_iter()
-                .map(|r| SyncRecord {
-                    kind: from_dto(r.kind),
-                    id: r.id,
-                    updated_at: r.updated_at,
-                    deleted: r.deleted,
-                    payload: r.payload,
-                })
-                .collect(),
+            records: response.records.into_iter().map(from_record).collect(),
             cursor: response.cursor,
+            generation: response.generation,
+            latest: response.latest,
         })
     }
 }
@@ -480,9 +488,11 @@ mod tests {
                 "kind": "shopping_item", "id": id, "updated_at": 7,
                 "deleted": true, "payload": ""
             }]})))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"accepted": 1})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accepted": 0,
+                "superseded": [{"kind": "shopping_item", "id": id, "updated_at": 9,
+                                "deleted": false, "payload": "{}"}]
+            })))
             .expect(1)
             .mount(&server)
             .await;
@@ -493,10 +503,75 @@ mod tests {
             deleted: true,
             payload: String::new(),
         };
-        HttpServerGateway::plain_http_for_tests()
+        let pushed = HttpServerGateway::plain_http_for_tests()
             .push(&session(&server), &[record])
             .await
             .unwrap();
+        assert_eq!(pushed.accepted, 0);
+        assert_eq!(
+            pushed.superseded,
+            [SyncRecord {
+                kind: EntityKind::ShoppingItem,
+                id,
+                updated_at: 9,
+                deleted: false,
+                payload: "{}".into()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_server_answers_without_the_newer_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sync/push"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"accepted": 0})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sync/pull"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"records": [], "cursor": 3})),
+            )
+            .mount(&server)
+            .await;
+        let gateway = HttpServerGateway::plain_http_for_tests();
+        let pushed = gateway.push(&session(&server), &[]).await.unwrap();
+        assert!(pushed.superseded.is_empty());
+        let page = gateway.pull(&session(&server), 3).await.unwrap();
+        assert_eq!((page.generation.as_str(), page.latest), ("", 0));
+    }
+
+    #[tokio::test]
+    async fn only_401_means_the_session_is_over() {
+        let server = MockServer::start().await;
+        for (route, status) in [("/households", 409), ("/households/join", 403)] {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_json(serde_json::json!({"error": "no"})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let gateway = HttpServerGateway::plain_http_for_tests();
+        assert_eq!(
+            gateway
+                .create_household(&session(&server), "Home")
+                .await
+                .unwrap_err(),
+            AppError::Conflict("no".into())
+        );
+        assert_eq!(
+            gateway
+                .join_household(&session(&server), "X")
+                .await
+                .unwrap_err(),
+            AppError::Remote("no".into())
+        );
     }
 
     #[tokio::test]
@@ -509,7 +584,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "records": [{"kind": "recipe", "id": id, "updated_at": 9,
                              "deleted": false, "payload": "{}"}],
-                "cursor": 6
+                "cursor": 6, "generation": "abc", "latest": 8
             })))
             .mount(&server)
             .await;
@@ -518,6 +593,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page.cursor, 6);
+        assert_eq!((page.generation.as_str(), page.latest), ("abc", 8));
         assert_eq!(
             page.records,
             [SyncRecord {
