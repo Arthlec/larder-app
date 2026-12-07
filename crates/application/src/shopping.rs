@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use larder_domain::{
     FoodCategory, Id, IngredientCatalogue, PantryItem, ShoppingItem, StorageLocation, Unit,
-    shopping::default_location,
+    catalogue::normalise, shopping::default_location,
 };
 
 use crate::error::{AppError, AppResult};
@@ -44,8 +44,12 @@ impl ShoppingService {
         Ok(items)
     }
 
-    /// Adds a line. If the same ingredient is already on the list, unticked
-    /// and in the same unit, its quantity is increased instead.
+    /// Adds a line. If the same product is already on the list, unticked and
+    /// in the same unit, its quantity is increased instead.
+    ///
+    /// "Same" is the same words once normalised ("Tomato", "tomatoes"), not
+    /// the same catalogue entry: Brie and Cheddar are both cheese, and
+    /// someone who lists both wants both.
     pub fn add(
         &self,
         name: &str,
@@ -57,12 +61,12 @@ impl ShoppingService {
             .or_else(|| self.catalogue.category(name))
             .unwrap_or(FoodCategory::Other);
         let new = ShoppingItem::new(name, category, quantity, unit)?;
-        let key = self.catalogue.key(&new.name);
+        let product = product(&new.name);
         let existing = self
             .shopping
             .list()?
             .into_iter()
-            .find(|i| !i.checked && i.unit == unit && self.catalogue.key(&i.name) == key);
+            .find(|i| !i.checked && i.unit == unit && product == self::product(&i.name));
         let item = match existing {
             Some(mut line) => {
                 line.quantity += quantity;
@@ -77,26 +81,43 @@ impl ShoppingService {
     /// Adds the ingredients a dish is missing, skipping those already listed.
     /// Returns how many lines were added.
     pub fn add_missing(&self, names: &[String]) -> AppResult<usize> {
-        let mut listed: Vec<_> = self
+        let mut listed: Vec<String> = self
             .shopping
             .list()?
-            .iter()
+            .into_iter()
             .filter(|i| !i.checked)
-            .map(|i| self.catalogue.key(&i.name))
+            .map(|i| i.name)
             .collect();
         let mut added = 0;
         for name in names {
-            let key = self.catalogue.key(name);
-            if key.as_str().is_empty() || listed.contains(&key) {
+            if self.catalogue.key(name).as_str().is_empty()
+                || listed.iter().any(|l| self.covers(l, name))
+            {
                 continue;
             }
             let category = self.catalogue.category(name).unwrap_or(FoodCategory::Other);
             self.shopping
                 .save(&ShoppingItem::new(name, category, 1.0, Unit::Piece)?)?;
-            listed.push(key);
+            listed.push(name.clone());
             added += 1;
         }
         Ok(added)
+    }
+
+    /// Whether the line `listed` already answers a dish's need for `wanted`:
+    /// the same words, or one catalogue entry of which one of the two is the
+    /// general name ("zucchini" listed for "courgettes", "cheddar" listed
+    /// for "cheese"). Two varieties do not cover each other: Cheddar on the
+    /// list does not bring the Brie a dish asks for.
+    fn covers(&self, listed: &str, wanted: &str) -> bool {
+        if product(listed) == product(wanted) {
+            return true;
+        }
+        let key = self.catalogue.key(wanted);
+        key == self.catalogue.key(listed)
+            && [listed, wanted]
+                .iter()
+                .any(|name| normalise(name) == key.as_str())
     }
 
     pub fn set_checked(&self, id: Id, checked: bool) -> AppResult<()> {
@@ -134,6 +155,15 @@ impl ShoppingService {
             self.mark_bought(item.id, None)?;
         }
         Ok(checked.len())
+    }
+}
+
+/// What two lines must share to be one product: the normalised name, or
+/// the name as typed when normalisation leaves nothing of it.
+fn product(name: &str) -> String {
+    match normalise(name) {
+        words if words.is_empty() => name.trim().to_lowercase(),
+        words => words,
     }
 }
 
@@ -187,6 +217,30 @@ mod tests {
         let list = f.service.list().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].quantity, 5.0);
+    }
+
+    #[test]
+    fn two_varieties_of_one_ingredient_stay_two_lines() {
+        let f = fixture();
+        f.service.add("Cheddar", None, 1.0, Unit::Piece).unwrap();
+        f.service.add("Brie", None, 1.0, Unit::Piece).unwrap();
+        f.service.add("red wine", None, 1.0, Unit::Piece).unwrap();
+        f.service.add("white wine", None, 1.0, Unit::Piece).unwrap();
+        let list = f.service.list().unwrap();
+        assert_eq!(list.len(), 4);
+        assert!(list.iter().all(|line| line.quantity == 1.0));
+    }
+
+    #[test]
+    fn add_missing_does_not_take_one_variety_for_another() {
+        let f = fixture();
+        f.service.add("Cheddar", None, 1.0, Unit::Piece).unwrap();
+        let added = f
+            .service
+            .add_missing(&["Brie".into(), "cheese".into()])
+            .unwrap();
+        // The Brie is added; "cheese" is covered by the Cheddar.
+        assert_eq!(added, 1);
     }
 
     #[test]
