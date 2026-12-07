@@ -12,18 +12,21 @@ fn main() {
     match services::Services::build() {
         Ok(services) => {
             services::install(services);
-            launch();
+            launch(ui::App);
         }
         Err(e) => {
-            // Without storage the app cannot do anything useful.
+            // Without storage the app cannot do anything useful. Said in a
+            // window: started from a launcher or on a phone, nobody reads
+            // the standard error.
             eprintln!("larder: cannot open the database: {e}");
-            std::process::exit(1);
+            ui::fail_to_start(e.to_string());
+            launch(ui::StartupFailure);
         }
     }
 }
 
 #[cfg(feature = "desktop")]
-fn launch() {
+fn launch(app: fn() -> dioxus::prelude::Element) {
     use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
     // A phone-shaped window, without the default application menu.
     let window = WindowBuilder::new()
@@ -31,10 +34,10 @@ fn launch() {
         .with_inner_size(LogicalSize::new(420.0, 800.0));
     dioxus::LaunchBuilder::new()
         .with_cfg(Config::new().with_window(window).with_menu(None))
-        .launch(ui::App);
+        .launch(app);
 }
 
 #[cfg(not(feature = "desktop"))]
-fn launch() {
-    dioxus::launch(ui::App);
+fn launch(app: fn() -> dioxus::prelude::Element) {
+    dioxus::launch(app);
 }

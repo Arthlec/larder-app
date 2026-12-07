@@ -21,8 +21,8 @@ This is the app. Household sharing needs the companion server, [`larder-server`]
 
 | Part | State |
 |---|---|
-| Domain, use cases, storage, recipe providers, sync client | Done, covered by 198 automated tests |
-| Sync against a real server | Verified end to end with two simulated devices, over HTTPS with the certificate pinned: wrong and missing pins are refused, sign-out ends the session on the server |
+| Domain, use cases, storage, recipe providers, sync client | Done, covered by 228 automated tests |
+| Sync against a real server | Verified end to end with two simulated devices, over HTTPS with the certificate pinned: wrong and missing pins are refused, sign-out ends the session on the server, a device with its clock an hour behind ends with the same data as the others |
 | Database encryption | Verified on desktop: the file has no readable header or content, a wrong key is refused, an unreadable file is set aside. On Android, the Keystore code builds but **has never run** (see the checklist under [Android](#android)) |
 | TheMealDB provider | Verified against the live API |
 | Spoonacular provider | Written from the API documentation, tested with hand-written responses only: not yet tried with a real key |
@@ -71,7 +71,7 @@ Needs the system WebView. On Arch Linux: `sudo pacman -S webkit2gtk-4.1 xdotool`
 cargo run -p larder
 ```
 
-Data is stored encrypted in `~/.local/share/larder/larder.db` (override with `LARDER_DATA_DIR`). The key is in the system keychain (GNOME Keyring or KWallet on Linux), under "larder"; without one, in `~/.config/larder/db.key` (override with `LARDER_KEY_FILE`). A database from before encryption cannot be read: it is set aside as `larder.db.unreadable` and the app starts empty.
+Data is stored encrypted in `~/.local/share/larder/larder.db` (override with `LARDER_DATA_DIR`). The key is in the system keychain (GNOME Keyring or KWallet on Linux), under "larder"; without one, in `~/.config/larder/db.key` (override with `LARDER_KEY_FILE`). A database from before encryption cannot be read: it is set aside as `larder.db.unreadable-<time>` and the app starts empty. If the keychain cannot be reached while a database exists, the app stops with a message and changes nothing.
 
 To sync, start [`larder-server`](https://github.com/Arthlec/larder-server), then in **Settings → Household sync** enter `https://<address>:8080`. The app shows the server's certificate fingerprint: compare it with the one the server printed at start-up before tapping **Trust and continue**.
 
@@ -119,7 +119,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit and [doc
 - Suggestions compare ingredient *presence*, not quantities: having one egg counts as having eggs.
 - Ingredient names are matched through a bundled catalogue of about 160 common ingredients with aliases. An ingredient the catalogue does not know still matches by name, but its diet compatibility cannot be checked; such recipes are flagged rather than hidden.
 - On Android, background reminders are planned 14 days ahead from what this phone knows. Food added on another phone of the household is covered after this phone's next sync; if the app is not opened for 14 days, reminders stop.
-- Sync resolves conflicts by "last write wins" using each device's clock. A device with a badly wrong clock can win or lose conflicts it should not.
+- Sync resolves conflicts by "last write wins" using each device's clock. A device with a badly wrong clock can win or lose conflicts it should not; every device still ends with the same data.
+- Items written by a newer version of the app that this one cannot read are left aside (the app says how many). After updating the app, sign out and in again to fetch them.
+- Deleted items are kept as hidden markers for sync and never purged.
+- On Android the daily reminder is scheduled every 24 hours from 09:00, so it moves by an hour when the clocks change, until the app is opened again.
+- Signing out leaves the data on the device; the next account signed in on it sends that data to its own household.
 - The server's certificate is trusted on first use: the fingerprint check at the first sign-in is what protects against someone intercepting the connection. Skipping it defeats the protection.
 - Losing the database key (restoring the app's files on another phone, resetting the Android Keystore) makes local data unreadable. What was shared with the household comes back by signing in again.
 

@@ -16,6 +16,10 @@ pub enum AppError {
     /// The remote side answered, but with an error.
     #[error("{0}")]
     Remote(String),
+    /// The server refused because of what it already holds (the account
+    /// already has a household, the name is taken).
+    #[error("{0}")]
+    Conflict(String),
     #[error("no sync server is configured")]
     NoServer,
     #[error("the server address must start with https://")]

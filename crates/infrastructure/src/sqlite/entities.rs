@@ -17,6 +17,12 @@ pub(crate) trait Stored: Serialize + DeserializeOwned + Sized {
     const KIND: EntityKind;
 
     /// Inserts or replaces the row (and clears any tombstone).
+    ///
+    /// A local change (`dirty`) is always dated after the version it
+    /// replaces, whatever the clock says: a device whose clock is behind
+    /// would otherwise date its edit before the version it has just
+    /// received, and lose against it everywhere. A remote version (not
+    /// `dirty`) keeps the date it came with.
     fn upsert(&self, conn: &Connection, updated_at: i64, dirty: bool) -> rusqlite::Result<()>;
     /// Live (not deleted) rows.
     fn load_all(conn: &Connection) -> rusqlite::Result<Vec<Self>>;
@@ -75,7 +81,9 @@ impl Stored for PantryItem {
                 name = excluded.name, category = excluded.category,
                 location = excluded.location, quantity = excluded.quantity,
                 unit = excluded.unit, expires_on = excluded.expires_on,
-                added_on = excluded.added_on, updated_at = excluded.updated_at,
+                added_on = excluded.added_on, updated_at = CASE WHEN excluded.dirty
+                    THEN MAX(excluded.updated_at, pantry_items.updated_at + 1)
+                    ELSE excluded.updated_at END,
                 deleted = 0, dirty = excluded.dirty",
             params![
                 self.id.to_string(),
@@ -137,7 +145,9 @@ impl Stored for ShoppingItem {
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, category = excluded.category,
                 quantity = excluded.quantity, unit = excluded.unit,
-                checked = excluded.checked, updated_at = excluded.updated_at,
+                checked = excluded.checked, updated_at = CASE WHEN excluded.dirty
+                    THEN MAX(excluded.updated_at, shopping_items.updated_at + 1)
+                    ELSE excluded.updated_at END,
                 deleted = 0, dirty = excluded.dirty",
             params![
                 self.id.to_string(),
@@ -198,7 +208,9 @@ impl Stored for Recipe {
                 title = excluded.title, source = excluded.source,
                 instructions = excluded.instructions, image_url = excluded.image_url,
                 source_url = excluded.source_url, external_id = excluded.external_id,
-                updated_at = excluded.updated_at, deleted = 0, dirty = excluded.dirty",
+                updated_at = CASE WHEN excluded.dirty
+                    THEN MAX(excluded.updated_at, recipes.updated_at + 1)
+                    ELSE excluded.updated_at END, deleted = 0, dirty = excluded.dirty",
             params![
                 id,
                 self.title,

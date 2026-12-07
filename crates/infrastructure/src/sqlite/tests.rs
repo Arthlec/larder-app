@@ -227,8 +227,9 @@ fn an_unreadable_file_is_set_aside_and_replaced() {
         .unwrap();
     let new_key = DatabaseKey::generate().unwrap();
     let (db, opened) = Database::open_or_set_aside(&path, &new_key).unwrap();
-    let aside = path.with_extension("db.unreadable");
-    assert_eq!(opened, Opened::SetAside(aside.clone()));
+    let Opened::SetAside(aside) = opened else {
+        panic!("the unreadable file was not set aside");
+    };
     assert!(db.pantry().list().unwrap().is_empty());
     // The old file is kept, still readable with its own key.
     drop(db);
@@ -246,6 +247,30 @@ fn an_unreadable_file_is_set_aside_and_replaced() {
         Database::open_or_set_aside(&path, &new_key).unwrap().1,
         Opened::Normally
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_file_set_aside_earlier_is_never_replaced() {
+    let (dir, path) = temp_db_path();
+    let mut set_aside = Vec::new();
+    for _ in 0..2 {
+        // Each start has another key than the file was written with.
+        let (db, opened) =
+            Database::open_or_set_aside(&path, &DatabaseKey::generate().unwrap()).unwrap();
+        drop(db);
+        let (db, opened_again) =
+            Database::open_or_set_aside(&path, &DatabaseKey::generate().unwrap()).unwrap();
+        drop(db);
+        assert_eq!(opened, Opened::Normally);
+        let Opened::SetAside(aside) = opened_again else {
+            panic!("the unreadable file was not set aside");
+        };
+        set_aside.push(aside);
+        std::fs::remove_file(&path).unwrap();
+    }
+    assert_ne!(set_aside[0], set_aside[1]);
+    assert!(set_aside.iter().all(|aside| aside.exists()));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -276,11 +301,28 @@ fn key_hex_round_trips_and_is_not_printed() {
 #[test]
 fn http_cache_expires() {
     let (db, now) = db();
-    db.cache_put("k", "body").unwrap();
+    db.cache_put("k", "body", 500).unwrap();
     assert_eq!(db.cache_get("k", 500).unwrap().as_deref(), Some("body"));
     now.store(1_600, Ordering::SeqCst);
     assert_eq!(db.cache_get("k", 500).unwrap(), None);
     assert_eq!(db.cache_get("other", 500).unwrap(), None);
+}
+
+#[test]
+fn storing_a_response_drops_the_expired_ones() {
+    let (db, now) = db();
+    db.cache_put("old", "body", 500).unwrap();
+    now.store(1_600, Ordering::SeqCst);
+    db.cache_put("new", "body", 500).unwrap();
+    let kept: Vec<String> = db
+        .conn()
+        .prepare("SELECT key FROM http_cache")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(kept, ["new"]);
 }
 
 // --- sync store -----------------------------------------------------------
@@ -325,7 +367,7 @@ fn mark_pushed_clears_pending() {
     db.pantry().save(&milk()).unwrap();
     let store = db.sync_store();
     let pending = store.pending().unwrap();
-    store.mark_pushed(&pending).unwrap();
+    store.mark_pushed(&pending, &[]).unwrap();
     assert!(store.pending().unwrap().is_empty());
 }
 
@@ -339,7 +381,7 @@ fn edit_during_push_stays_pending() {
     now.store(2_000, Ordering::SeqCst);
     item.quantity = 0.2;
     db.pantry().save(&item).unwrap();
-    store.mark_pushed(&in_flight).unwrap();
+    store.mark_pushed(&in_flight, &[]).unwrap();
     let pending = store.pending().unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].updated_at, 2_000);
@@ -364,7 +406,13 @@ fn remote_insert_is_applied_and_not_pending() {
     let (db, _) = db();
     let item = milk();
     let store = db.sync_store();
-    assert_eq!(store.apply_remote(&[remote(&item, 500, false)]).unwrap(), 1);
+    assert_eq!(
+        store
+            .apply_remote(&[remote(&item, 500, false)], 0)
+            .unwrap()
+            .changed,
+        1
+    );
     assert_eq!(db.pantry().list().unwrap(), [item]);
     assert!(store.pending().unwrap().is_empty());
 }
@@ -377,8 +425,9 @@ fn newer_remote_change_overwrites_local() {
     item.quantity = 9.0;
     assert_eq!(
         db.sync_store()
-            .apply_remote(&[remote(&item, 5_000, false)])
-            .unwrap(),
+            .apply_remote(&[remote(&item, 5_000, false)], 0)
+            .unwrap()
+            .changed,
         1
     );
     assert_eq!(db.pantry().get(item.id).unwrap().unwrap().quantity, 9.0);
@@ -393,8 +442,9 @@ fn older_remote_change_loses_and_local_stays_pending() {
     item.quantity = 9.0;
     assert_eq!(
         db.sync_store()
-            .apply_remote(&[remote(&item, 10, false)])
-            .unwrap(),
+            .apply_remote(&[remote(&item, 10, false)], 0)
+            .unwrap()
+            .changed,
         0
     );
     assert_eq!(db.pantry().get(item.id).unwrap().unwrap().quantity, 1.5);
@@ -408,8 +458,8 @@ fn own_change_echoed_back_is_ignored() {
     db.pantry().save(&item).unwrap();
     let store = db.sync_store();
     let pushed = store.pending().unwrap();
-    store.mark_pushed(&pushed).unwrap();
-    assert_eq!(store.apply_remote(&pushed).unwrap(), 0);
+    store.mark_pushed(&pushed, &[]).unwrap();
+    assert_eq!(store.apply_remote(&pushed, 0).unwrap().changed, 0);
 }
 
 #[test]
@@ -419,7 +469,10 @@ fn remote_delete_removes_local_item() {
     db.pantry().save(&item).unwrap();
     let store = db.sync_store();
     assert_eq!(
-        store.apply_remote(&[remote(&item, 5_000, true)]).unwrap(),
+        store
+            .apply_remote(&[remote(&item, 5_000, true)], 0)
+            .unwrap()
+            .changed,
         1
     );
     assert!(db.pantry().list().unwrap().is_empty());
@@ -431,8 +484,9 @@ fn remote_delete_of_unknown_item_is_a_no_op() {
     let (db, _) = db();
     assert_eq!(
         db.sync_store()
-            .apply_remote(&[remote(&milk(), 5_000, true)])
-            .unwrap(),
+            .apply_remote(&[remote(&milk(), 5_000, true)], 0)
+            .unwrap()
+            .changed,
         0
     );
 }
@@ -444,7 +498,7 @@ fn local_edit_newer_than_remote_delete_survives() {
     now.store(9_000, Ordering::SeqCst);
     db.pantry().save(&item).unwrap();
     db.sync_store()
-        .apply_remote(&[remote(&item, 5_000, true)])
+        .apply_remote(&[remote(&item, 5_000, true)], 0)
         .unwrap();
     assert_eq!(db.pantry().list().unwrap().len(), 1);
 }
@@ -470,22 +524,28 @@ fn remote_recipe_and_shopping_records_are_applied() {
             payload: serde_json::to_string(&line).unwrap(),
         },
     ];
-    assert_eq!(db.sync_store().apply_remote(&records).unwrap(), 2);
+    assert_eq!(
+        db.sync_store().apply_remote(&records, 0).unwrap().changed,
+        2
+    );
     assert_eq!(db.recipes().list().unwrap(), [recipe]);
     assert_eq!(db.shopping().list().unwrap(), [line]);
 }
 
 #[test]
-fn corrupt_remote_payload_fails_and_applies_nothing() {
+fn a_payload_this_app_cannot_read_is_left_aside_and_the_rest_applied() {
     let (db, _) = db();
     let good = milk();
-    let mut bad = remote(&milk(), 1, false);
-    bad.payload = "not json".into();
-    let result = db
-        .sync_store()
-        .apply_remote(&[remote(&good, 1, false), bad]);
-    assert!(result.is_err());
-    assert!(db.pantry().list().unwrap().is_empty());
+    let mut from_a_newer_app = remote(&milk(), 1, false);
+    from_a_newer_app.payload = from_a_newer_app.payload.replace("Litre", "Gallon");
+    let store = db.sync_store();
+    let applied = store
+        .apply_remote(&[from_a_newer_app, remote(&good, 1, false)], 7)
+        .unwrap();
+    assert_eq!((applied.changed, applied.skipped), (1, 1));
+    assert_eq!(db.pantry().list().unwrap(), [good]);
+    // The cursor moves past it: the next sync does not stop there again.
+    assert_eq!(store.cursor().unwrap(), 7);
 }
 
 #[test]
@@ -493,18 +553,134 @@ fn cursor_defaults_to_zero_and_persists() {
     let (db, _) = db();
     let store = db.sync_store();
     assert_eq!(store.cursor().unwrap(), 0);
-    store.set_cursor(42).unwrap();
+    store.apply_remote(&[], 42).unwrap();
     assert_eq!(db.sync_store().cursor().unwrap(), 42);
 }
 
 #[test]
-fn reset_marks_everything_pending_and_rewinds_cursor() {
+fn reset_marks_everything_pending_rewinds_cursor_and_forgets_the_server() {
     let (db, _) = db();
     db.pantry().save(&milk()).unwrap();
     let store = db.sync_store();
-    store.mark_pushed(&store.pending().unwrap()).unwrap();
-    store.set_cursor(42).unwrap();
+    store.mark_pushed(&store.pending().unwrap(), &[]).unwrap();
+    store.apply_remote(&[], 42).unwrap();
+    assert_eq!(store.generation().unwrap(), None);
+    store.set_generation("abc").unwrap();
+    assert_eq!(store.generation().unwrap().as_deref(), Some("abc"));
     store.reset().unwrap();
     assert_eq!(store.pending().unwrap().len(), 1);
     assert_eq!(store.cursor().unwrap(), 0);
+    assert_eq!(store.generation().unwrap(), None);
+}
+
+#[test]
+fn a_local_change_is_always_dated_after_the_version_it_replaces() {
+    let (db, now) = db();
+    let mut item = milk();
+    let store = db.sync_store();
+    // Received from a device whose clock is ahead of this one's.
+    store
+        .apply_remote(&[remote(&item, 5_000, false)], 1)
+        .unwrap();
+    assert_eq!(now.load(Ordering::SeqCst), 1_000);
+
+    item.quantity = 0.5;
+    db.pantry().save(&item).unwrap();
+    assert_eq!(store.pending().unwrap()[0].updated_at, 5_001);
+    db.pantry().delete(item.id).unwrap();
+    assert_eq!(store.pending().unwrap()[0].updated_at, 5_002);
+    // Reviving it too, and for the other kinds of rows.
+    db.pantry().save(&item).unwrap();
+    assert_eq!(store.pending().unwrap()[0].updated_at, 5_003);
+    let recipe = omelette();
+    let line = ShoppingItem::new("Eggs", FoodCategory::Egg, 6.0, Unit::Piece).unwrap();
+    for _ in 0..2 {
+        db.recipes().save(&recipe).unwrap();
+        db.shopping().save(&line).unwrap();
+    }
+    let stamps: Vec<i64> = store
+        .pending()
+        .unwrap()
+        .iter()
+        .filter(|r| r.kind != EntityKind::PantryItem)
+        .map(|r| r.updated_at)
+        .collect();
+    assert_eq!(stamps, [1_001, 1_001]);
+    // A clock that has moved on is used as it is.
+    now.store(9_000, Ordering::SeqCst);
+    db.pantry().save(&item).unwrap();
+    assert!(
+        store
+            .pending()
+            .unwrap()
+            .iter()
+            .any(|r| r.updated_at == 9_000)
+    );
+}
+
+#[test]
+fn a_pushed_row_the_server_did_not_keep_becomes_the_servers_version() {
+    let (db, _) = db();
+    let mut item = milk();
+    db.pantry().save(&item).unwrap();
+    let store = db.sync_store();
+    let sent = store.pending().unwrap();
+    // The household's version is dated before this device's edit (the
+    // server stored the edit under an earlier date, say): a pull would
+    // never replace the local row with it.
+    item.quantity = 9.0;
+    let theirs = remote(&item, 400, false);
+    let applied = store
+        .mark_pushed(&sent, std::slice::from_ref(&theirs))
+        .unwrap();
+    assert_eq!(applied.changed, 1);
+    assert_eq!(db.pantry().get(item.id).unwrap().unwrap().quantity, 9.0);
+    assert!(store.pending().unwrap().is_empty());
+    // Echoed back by a pull, it changes nothing.
+    assert_eq!(store.apply_remote(&[theirs], 1).unwrap().changed, 0);
+}
+
+#[test]
+fn a_deletion_that_won_removes_the_pushed_row() {
+    let (db, _) = db();
+    let item = milk();
+    db.pantry().save(&item).unwrap();
+    let store = db.sync_store();
+    let sent = store.pending().unwrap();
+    let applied = store
+        .mark_pushed(&sent, &[remote(&item, 5_000, true)])
+        .unwrap();
+    assert_eq!(applied.changed, 1);
+    assert!(db.pantry().list().unwrap().is_empty());
+    assert!(store.pending().unwrap().is_empty());
+}
+
+#[test]
+fn a_row_edited_since_it_was_sent_is_not_replaced() {
+    let (db, now) = db();
+    let mut item = milk();
+    db.pantry().save(&item).unwrap();
+    let store = db.sync_store();
+    let sent = store.pending().unwrap();
+    now.store(2_000, Ordering::SeqCst);
+    item.quantity = 0.2;
+    db.pantry().save(&item).unwrap();
+    let mut theirs = item.clone();
+    theirs.quantity = 9.0;
+    let applied = store
+        .mark_pushed(&sent, &[remote(&theirs, 5_000, false)])
+        .unwrap();
+    assert_eq!(applied.changed, 0);
+    assert_eq!(db.pantry().get(item.id).unwrap().unwrap().quantity, 0.2);
+    assert_eq!(store.pending().unwrap().len(), 1);
+}
+
+#[test]
+fn the_same_version_sent_back_changes_nothing() {
+    let (db, _) = db();
+    db.pantry().save(&milk()).unwrap();
+    let store = db.sync_store();
+    let sent = store.pending().unwrap();
+    assert_eq!(store.mark_pushed(&sent, &sent).unwrap().changed, 0);
+    assert!(store.pending().unwrap().is_empty());
 }

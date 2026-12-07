@@ -1,0 +1,32 @@
+name: Scheduled checks
+
+# Checks of the world outside the repository, which no change here causes:
+# they run weekly and do not block pull requests.
+on:
+  schedule:
+    - cron: "43 5 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # TheMealDB is the default recipe provider and is only described by its
+  # behaviour: this notices when its answers stop matching what the app reads.
+  live-recipes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Live TheMealDB search
+        run: cargo test -p larder-infrastructure --locked -- --ignored live
+
+  # Known vulnerabilities in the dependencies.
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories

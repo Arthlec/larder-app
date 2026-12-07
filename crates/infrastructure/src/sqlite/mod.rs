@@ -111,6 +111,24 @@ pub enum Opened {
     SetAside(PathBuf),
 }
 
+/// `larder.db.unreadable-<unix seconds>`, with a counter when taken: a file
+/// set aside earlier is never replaced, it may be the only copy of the data.
+fn free_aside_path(path: &Path) -> PathBuf {
+    let seconds = (system_now_ms() / 1000).to_string();
+    let mut suffix = seconds.clone();
+    let mut attempt = 1;
+    loop {
+        let mut aside = path.as_os_str().to_owned();
+        aside.push(format!(".unreadable-{suffix}"));
+        let aside = PathBuf::from(aside);
+        if !aside.exists() {
+            return aside;
+        }
+        attempt += 1;
+        suffix = format!("{seconds}-{attempt}");
+    }
+}
+
 impl Database {
     /// Opens (creating if needed) the encrypted database file.
     pub fn open(path: &Path, key: &DatabaseKey) -> AppResult<Self> {
@@ -131,7 +149,7 @@ impl Database {
             Ok(db) => Ok((db, Opened::Normally)),
             Err(Failed(e)) => Err(e),
             Err(Unreadable) => {
-                let aside = path.with_extension("db.unreadable");
+                let aside = free_aside_path(path);
                 std::fs::rename(path, &aside).map_err(storage)?;
                 for suffix in ["-wal", "-shm", "-journal"] {
                     let mut extra = path.as_os_str().to_owned();
@@ -245,9 +263,18 @@ impl Database {
             .map_err(storage)
     }
 
-    pub(crate) fn cache_put(&self, key: &str, body: &str) -> AppResult<()> {
+    /// Stores a response and drops those older than `max_age_ms`, which
+    /// `cache_get` would no longer serve: the table stays as small as a
+    /// day's searches.
+    pub(crate) fn cache_put(&self, key: &str, body: &str, max_age_ms: i64) -> AppResult<()> {
         let now = self.now_ms();
-        self.conn()
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM http_cache WHERE fetched_at < ?1",
+            params![now - max_age_ms],
+        )
+        .map_err(storage)?;
+        conn
             .execute(
                 "INSERT INTO http_cache(key, body, fetched_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO UPDATE SET body = excluded.body, fetched_at = excluded.fetched_at",
@@ -297,7 +324,8 @@ impl<T: Stored> Repository<T> for SqliteRepo<T> {
             .conn()
             .execute(
                 &format!(
-                    "UPDATE {} SET deleted = 1, dirty = 1, updated_at = ?2
+                    "UPDATE {} SET deleted = 1, dirty = 1,
+                        updated_at = MAX(?2, updated_at + 1)
                      WHERE id = ?1 AND deleted = 0",
                     T::TABLE
                 ),

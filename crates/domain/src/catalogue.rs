@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use crate::diet::{DietCheck, DietProfile, Exclusion};
+use crate::diet::{Diet, DietCheck, DietProfile, Exclusion};
 use crate::food::FoodCategory;
 
 /// Canonical, comparable name of an ingredient.
@@ -25,13 +25,23 @@ pub struct IngredientInfo {
     pub name: &'static str,
     pub category: FoodCategory,
     pub contains: &'static [Exclusion],
+    /// Comes from an animal without being meat, fish, dairy or egg (honey).
+    pub animal_derived: bool,
 }
 
 impl IngredientInfo {
     pub fn check(&self, profile: &DietProfile) -> DietCheck {
         let excluded = self.contains.iter().any(|e| profile.exclusions.contains(e))
             || implied_exclusion(self.category).is_some_and(|e| profile.exclusions.contains(&e));
-        if excluded || !profile.diet.allows_category(self.category) {
+        // A vegan avoids eggs and dairy inside a prepared ingredient too
+        // (mayonnaise, pesto, milk chocolate), whatever its category.
+        let not_vegan = profile.diet == Diet::Vegan
+            && (self.animal_derived
+                || self
+                    .contains
+                    .iter()
+                    .any(|e| matches!(e, Exclusion::Eggs | Exclusion::Lactose)));
+        if excluded || not_vegan || !profile.diet.allows_category(self.category) {
             DietCheck::Incompatible
         } else {
             DietCheck::Compatible
@@ -129,6 +139,10 @@ fn singular(word: &str) -> String {
     if w.len() <= 3 {
         return w.to_string();
     }
+    // Not "chilly": the singular keeps its i.
+    if let "chillies" | "chilies" = w {
+        return w[..w.len() - 2].to_string();
+    }
     if let Some(stem) = w.strip_suffix("ies") {
         return format!("{stem}y");
     }
@@ -146,15 +160,64 @@ fn singular(word: &str) -> String {
     w.to_string()
 }
 
-/// Lowercases, strips punctuation, digits and descriptor words, and
-/// singularises: `"2 large Tomatoes, chopped"` becomes `["tomato"]`.
+/// Plurals that name another ingredient than their singular: "pepper" is
+/// the spice, "peppers" are the vegetable.
+const PLURAL_MEANS: &[(&str, &str)] = &[("peppers", "capsicum")];
+
+/// Descriptors that are also an ingredient when nothing else is named:
+/// "garlic clove" is garlic, "cloves" alone are the spice.
+const ALSO_INGREDIENTS: &[&str] = &["clove"];
+
+/// The unaccented letters of `c`, so "Gruyère" and "gruyere" compare equal.
+fn unaccented(c: char) -> &'static str {
+    match c {
+        'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' => "a",
+        'ç' => "c",
+        'è' | 'é' | 'ê' | 'ë' => "e",
+        'ì' | 'í' | 'î' | 'ï' => "i",
+        'ñ' => "n",
+        'ò' | 'ó' | 'ô' | 'ö' | 'õ' => "o",
+        'ù' | 'ú' | 'û' | 'ü' => "u",
+        'œ' => "oe",
+        'æ' => "ae",
+        _ => "",
+    }
+}
+
+/// Lowercases, removes accents, strips punctuation, digits and descriptor
+/// words, and singularises: `"2 large Tomatoes, chopped"` becomes
+/// `["tomato"]`.
 fn tokens(raw: &str) -> Vec<String> {
-    raw.to_lowercase()
+    let mut plain = String::with_capacity(raw.len());
+    for c in raw.to_lowercase().chars() {
+        match unaccented(c) {
+            "" => plain.push(c),
+            letters => plain.push_str(letters),
+        }
+    }
+    let words: Vec<String> = plain
         .split(|c: char| !c.is_alphabetic())
         .filter(|t| !t.is_empty())
-        .map(singular)
+        .map(
+            |t| match PLURAL_MEANS.iter().find(|(plural, _)| *plural == t) {
+                Some((_, meaning)) => meaning.to_string(),
+                None => singular(t),
+            },
+        )
+        .collect();
+    let named: Vec<String> = words
+        .iter()
         .filter(|t| !DESCRIPTORS.contains(&t.as_str()))
-        .collect()
+        .cloned()
+        .collect();
+    if named.is_empty() {
+        return words
+            .into_iter()
+            .filter(|t| ALSO_INGREDIENTS.contains(&t.as_str()))
+            .take(1)
+            .collect();
+    }
+    named
 }
 
 pub fn normalise(raw: &str) -> String {
@@ -177,6 +240,7 @@ impl IngredientCatalogue {
                 name,
                 category: *category,
                 contains,
+                animal_derived: ANIMAL_DERIVED.contains(name),
             });
             index.insert(normalise(name), i);
             for alias in *aliases {
@@ -216,11 +280,42 @@ impl IngredientCatalogue {
         self.resolve(raw).map(|i| i.category)
     }
 
+    /// Checks a free-text ingredient against a diet profile.
+    ///
+    /// Every known word group counts and the worst one wins, so "peanut oil"
+    /// is judged as peanut and oil, not as oil alone. This errs on the side
+    /// of refusing: "cocoa butter" is treated as containing butter. Nothing
+    /// known at all gives `Unverified`.
     pub fn check(&self, raw: &str, profile: &DietProfile) -> DietCheck {
-        match self.resolve(raw) {
-            Some(info) => info.check(profile),
-            None => DietCheck::Unverified,
+        self.parts(raw)
+            .into_iter()
+            .map(|info| info.check(profile))
+            .reduce(DietCheck::worst)
+            .unwrap_or(DietCheck::Unverified)
+    }
+
+    /// Every catalogue entry named in `raw`, reading left to right and taking
+    /// the longest word group each time ("coconut milk" is one entry, not
+    /// coconut then milk). Unknown words are skipped.
+    fn parts(&self, raw: &str) -> Vec<&IngredientInfo> {
+        let toks = tokens(raw);
+        let mut found = Vec::new();
+        let mut start = 0;
+        while start < toks.len() {
+            let longest = (1..=toks.len() - start).rev().find_map(|len| {
+                self.index
+                    .get(&toks[start..start + len].join(" "))
+                    .map(|&i| (len, i))
+            });
+            match longest {
+                Some((len, i)) => {
+                    found.push(&self.entries[i]);
+                    start += len;
+                }
+                None => start += 1,
+            }
         }
+        found
     }
 
     /// Canonical names, for autocomplete.
@@ -232,6 +327,10 @@ impl IngredientCatalogue {
 use Exclusion::{Eggs as E, Gluten as G, Lactose as L, Nuts as N};
 use FoodCategory::*;
 
+/// Catalogue names that come from an animal although their category does
+/// not say so.
+const ANIMAL_DERIVED: &[&str] = &["honey"];
+
 type Row = (
     &'static str,
     &'static [&'static str],
@@ -242,7 +341,7 @@ type Row = (
 #[rustfmt::skip]
 const DATA: &[Row] = &[
     // Vegetables
-    ("tomato", &["cherry tomato", "plum tomato", "vine tomato"], Vegetable, &[]),
+    ("tomato", &["cherry tomato", "plum tomato", "vine tomato", "beef tomato"], Vegetable, &[]),
     ("canned tomato", &["tinned tomato", "tomato passata", "passata", "tomato sauce", "tomato puree", "tomato paste"], Vegetable, &[]),
     ("onion", &["red onion", "white onion", "yellow onion", "brown onion"], Vegetable, &[]),
     ("spring onion", &["scallion", "green onion"], Vegetable, &[]),
@@ -254,17 +353,17 @@ const DATA: &[Row] = &[
     ("bell pepper", &["red pepper", "green pepper", "yellow pepper", "capsicum", "pepper bell"], Vegetable, &[]),
     ("chilli", &["chili", "chile", "red chilli", "green chilli", "jalapeno", "chilli pepper"], Vegetable, &[]),
     ("courgette", &["zucchini"], Vegetable, &[]),
-    ("aubergine", &["eggplant"], Vegetable, &[]),
+    ("aubergine", &["eggplant", "egg plant"], Vegetable, &[]),
     ("cucumber", &[], Vegetable, &[]),
-    ("lettuce", &["salad", "romaine", "iceberg", "mixed leaves"], Vegetable, &[]),
+    ("lettuce", &["salad", "romaine", "iceberg", "salad leaves", "lamb's lettuce"], Vegetable, &[]),
     ("spinach", &["baby spinach"], Vegetable, &[]),
     ("kale", &[], Vegetable, &[]),
     ("cabbage", &["red cabbage", "white cabbage", "savoy cabbage"], Vegetable, &[]),
     ("broccoli", &[], Vegetable, &[]),
-    ("cauliflower", &[], Vegetable, &[]),
+    ("cauliflower", &["cauliflower steak"], Vegetable, &[]),
     ("leek", &[], Vegetable, &[]),
     ("celery", &[], Vegetable, &[]),
-    ("mushroom", &["button mushroom", "chestnut mushroom", "portobello"], Vegetable, &[]),
+    ("mushroom", &["button mushroom", "chestnut mushroom", "portobello", "oyster mushroom"], Vegetable, &[]),
     ("pea", &["green pea", "garden pea"], Vegetable, &[]),
     ("green bean", &["french bean", "string bean"], Vegetable, &[]),
     ("sweetcorn", &["corn", "corn kernel"], Vegetable, &[]),
@@ -273,6 +372,7 @@ const DATA: &[Row] = &[
     ("asparagus", &[], Vegetable, &[]),
     ("avocado", &[], Vegetable, &[]),
     ("ginger", &["ginger root"], Vegetable, &[]),
+    ("water chestnut", &[], Vegetable, &[]),
     ("radish", &[], Vegetable, &[]),
     ("turnip", &[], Vegetable, &[]),
     ("parsnip", &[], Vegetable, &[]),
@@ -288,7 +388,7 @@ const DATA: &[Row] = &[
     ("dill", &[], Vegetable, &[]),
     ("chive", &[], Vegetable, &[]),
     // Fruit
-    ("apple", &[], Fruit, &[]),
+    ("apple", &["crab apple"], Fruit, &[]),
     ("banana", &[], Fruit, &[]),
     ("lemon", &["lemon juice", "lemon zest"], Fruit, &[]),
     ("lime", &["lime juice"], Fruit, &[]),
@@ -318,8 +418,8 @@ const DATA: &[Row] = &[
     ("gelatine", &["gelatin"], Meat, &[]),
     ("lard", &["suet", "dripping"], Meat, &[]),
     // Fish & shellfish
-    ("salmon", &["smoked salmon"], Fish, &[]),
-    ("tuna", &["canned tuna", "tinned tuna"], Fish, &[]),
+    ("salmon", &["smoked salmon", "salmon steak"], Fish, &[]),
+    ("tuna", &["canned tuna", "tinned tuna", "tuna steak"], Fish, &[]),
     ("cod", &[], Fish, &[]),
     ("white fish", &["haddock", "pollock", "hake", "sea bass", "tilapia", "fish"], Fish, &[]),
     ("mackerel", &[], Fish, &[]),
@@ -333,6 +433,7 @@ const DATA: &[Row] = &[
     ("crab", &[], Shellfish, &[]),
     ("squid", &["calamari"], Shellfish, &[]),
     ("scallop", &[], Shellfish, &[]),
+    ("seafood", &["shellfish", "lobster", "langoustine", "crayfish"], Shellfish, &[]),
     ("oyster sauce", &["oyster"], Shellfish, &[]),
     // Dairy & eggs
     ("milk", &["whole milk", "semi skimmed milk", "skimmed milk"], Dairy, &[]),
@@ -344,15 +445,17 @@ const DATA: &[Row] = &[
     ("mozzarella", &["burrata"], Dairy, &[]),
     ("feta", &["feta cheese", "halloumi"], Dairy, &[]),
     ("cream cheese", &["mascarpone", "ricotta"], Dairy, &[]),
-    ("egg", &["egg yolk", "egg white", "free range egg"], Egg, &[]),
+    ("egg", &["egg yolk", "egg white", "free range egg", "duck egg", "quail egg"], Egg, &[]),
     ("mayonnaise", &["mayo"], Condiment, &[E]),
     // Plant milks: listed so "coconut milk" is not mistaken for dairy.
     ("coconut milk", &["coconut cream"], Beverage, &[]),
-    ("plant milk", &["soy milk", "oat milk", "almond milk", "rice milk", "soya milk"], Beverage, &[]),
+    ("plant milk", &["soy milk", "oat milk", "rice milk", "soya milk"], Beverage, &[]),
+    ("nut milk", &["almond milk", "cashew milk", "hazelnut milk"], Beverage, &[N]),
     // Grains, pasta, bakery
     ("rice", &["basmati rice", "long grain rice", "jasmine rice", "white rice", "brown rice", "risotto rice", "arborio rice"], Grain, &[]),
     ("pasta", &["spaghetti", "penne", "fusilli", "macaroni", "tagliatelle", "linguine", "lasagne sheet", "lasagne", "farfalle", "rigatoni"], Grain, &[G]),
-    ("noodle", &["egg noodle", "ramen noodle", "udon"], Grain, &[G]),
+    ("noodle", &["ramen noodle", "udon"], Grain, &[G]),
+    ("egg noodle", &[], Grain, &[G, E]),
     ("rice noodle", &["vermicelli"], Grain, &[]),
     ("flour", &["plain flour", "all purpose flour", "self raising flour", "wheat flour", "bread flour"], Grain, &[G]),
     ("cornflour", &["cornstarch", "corn starch"], Grain, &[]),
@@ -374,11 +477,16 @@ const DATA: &[Row] = &[
     ("almond", &["flaked almond", "almond flour"], Nut, &[N]),
     ("walnut", &[], Nut, &[N]),
     ("cashew", &["cashew nut"], Nut, &[N]),
-    ("peanut", &["peanut butter"], Nut, &[N]),
+    ("peanut", &["peanut butter", "groundnut"], Nut, &[N]),
+    ("nut butter", &["almond butter", "cashew butter", "hazelnut butter"], Nut, &[N]),
     ("hazelnut", &[], Nut, &[N]),
     ("pine nut", &[], Nut, &[N]),
     ("pistachio", &[], Nut, &[N]),
     ("pecan", &[], Nut, &[N]),
+    ("macadamia", &[], Nut, &[N]),
+    ("brazil nut", &[], Nut, &[N]),
+    ("chestnut", &[], Nut, &[N]),
+    ("nut", &["mixed nut"], Nut, &[N]),
     ("sesame seed", &["sesame", "tahini"], Nut, &[]),
     ("sunflower seed", &["pumpkin seed", "chia seed", "flaxseed", "linseed"], Nut, &[]),
     ("coconut", &["desiccated coconut"], Nut, &[]),
@@ -394,13 +502,14 @@ const DATA: &[Row] = &[
     ("soy sauce", &["soya sauce"], Condiment, &[G]),
     ("mustard", &["dijon mustard", "wholegrain mustard", "mustard powder"], Condiment, &[]),
     ("ketchup", &["tomato ketchup"], Condiment, &[]),
-    ("vegetable stock", &["vegetable broth", "vegetable stock cube", "stock", "stock cube", "bouillon"], Condiment, &[]),
+    ("vegetable stock", &["vegetable broth", "vegetable stock cube", "vegetable bouillon"], Condiment, &[]),
     ("cumin", &["cumin seed"], Condiment, &[]),
     ("paprika", &["smoked paprika"], Condiment, &[]),
     ("turmeric", &[], Condiment, &[]),
     ("curry powder", &["curry paste", "garam masala"], Condiment, &[]),
     ("chilli powder", &["chilli flake", "cayenne", "cayenne pepper"], Condiment, &[]),
     ("cinnamon", &[], Condiment, &[]),
+    ("clove", &[], Condiment, &[]),
     ("nutmeg", &[], Condiment, &[]),
     ("oregano", &["mixed herb", "italian seasoning", "herbes de provence"], Condiment, &[]),
     ("bay leaf", &["bay"], Condiment, &[]),
@@ -435,6 +544,32 @@ mod tests {
         assert_eq!(normalise("Radishes"), "radish");
         assert_eq!(normalise("Couscous"), "couscous");
         assert_eq!(normalise("glass"), "glass");
+    }
+
+    #[test]
+    fn names_as_people_and_providers_write_them() {
+        let c = cat();
+        let cases = [
+            ("Dried Red Chillies", "chilli"),
+            ("Birds-eye Chillies", "chilli"),
+            ("Blueberries", "blueberry"),
+            ("Gruyère", "cheese"),
+            ("crème fraîche", "cream"),
+            ("Jalapeño", "chilli"),
+            ("Egg Plants", "aubergine"),
+            ("tuna steak", "tuna"),
+            ("steak", "beef"),
+            ("Peppers", "bell pepper"),
+            ("Mixed peppers", "bell pepper"),
+            ("black pepper", "pepper"),
+            ("pepper", "pepper"),
+            ("Cloves", "clove"),
+            ("2 garlic cloves", "garlic"),
+            ("Mixed Spice", "mixed spice"),
+        ];
+        for (written, key) in cases {
+            assert_eq!(c.key(written).as_str(), key, "{written}");
+        }
     }
 
     #[test]
@@ -500,6 +635,109 @@ mod tests {
         assert_eq!(c.check("milk", &no_lactose), DietCheck::Incompatible);
         assert_eq!(c.check("mayonnaise", &no_eggs), DietCheck::Incompatible);
         assert_eq!(c.check("eggs", &no_eggs), DietCheck::Incompatible);
+    }
+
+    #[test]
+    fn an_allergen_named_beside_another_ingredient_is_seen() {
+        let c = cat();
+        let no_nuts = DietProfile::with_exclusions(Diet::Omnivore, [Exclusion::Nuts]);
+        let no_eggs = DietProfile::with_exclusions(Diet::Omnivore, [Exclusion::Eggs]);
+        let no_shellfish = DietProfile::with_exclusions(Diet::Omnivore, [Exclusion::Shellfish]);
+        let vegetarian = DietProfile::new(Diet::Vegetarian);
+        let vegan = DietProfile::new(Diet::Vegan);
+        let cases: &[(&str, &DietProfile)] = &[
+            ("Peanut Oil", &no_nuts),
+            ("Ground Nut Oil", &no_nuts),
+            ("walnut oil", &no_nuts),
+            ("almond butter", &no_nuts),
+            ("cashew milk", &no_nuts),
+            ("Almond Milk", &no_nuts),
+            ("mixed nuts", &no_nuts),
+            ("peanut butter", &no_nuts),
+            ("Egg Noodles", &no_eggs),
+            ("Egg Noodles", &vegan),
+            ("Shrimp Stock", &no_shellfish),
+            ("Seafood stock", &no_shellfish),
+            ("mixed seafood", &no_shellfish),
+            ("mixed seafood", &vegan),
+            ("Lamb Stock", &vegetarian),
+            ("Chicken Bouillon Powder", &vegetarian),
+            ("tuna in olive oil", &vegetarian),
+            ("sardines in oil", &vegan),
+        ];
+        for (name, profile) in cases {
+            assert_eq!(c.check(name, profile), DietCheck::Incompatible, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_vegan_avoids_eggs_dairy_and_honey_inside_prepared_ingredients() {
+        let c = cat();
+        let vegan = DietProfile::new(Diet::Vegan);
+        for name in ["mayonnaise", "pesto", "milk chocolate", "honey"] {
+            assert_eq!(c.check(name, &vegan), DietCheck::Incompatible, "{name}");
+        }
+        let vegetarian = DietProfile::new(Diet::Vegetarian);
+        for name in ["mayonnaise", "pesto", "milk chocolate", "honey"] {
+            assert_eq!(c.check(name, &vegetarian), DietCheck::Compatible, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_word_group_naming_one_ingredient_is_not_split() {
+        let c = cat();
+        let no_nuts = DietProfile::with_exclusions(Diet::Omnivore, [Exclusion::Nuts]);
+        let no_lactose = DietProfile::with_exclusions(Diet::Omnivore, [Exclusion::Lactose]);
+        let no_eggs = DietProfile::with_exclusions(Diet::Omnivore, [Exclusion::Eggs]);
+        let vegetarian = DietProfile::new(Diet::Vegetarian);
+        let vegan = DietProfile::new(Diet::Vegan);
+        assert_eq!(c.check("coconut milk", &no_lactose), DietCheck::Compatible);
+        assert_eq!(c.check("oat milk", &no_nuts), DietCheck::Compatible);
+        assert_eq!(c.check("peanut butter", &no_lactose), DietCheck::Compatible);
+        assert_eq!(c.check("almond butter", &no_lactose), DietCheck::Compatible);
+        assert_eq!(c.check("butter beans", &vegan), DietCheck::Compatible);
+        assert_eq!(c.check("butternut squash", &no_nuts), DietCheck::Compatible);
+        assert_eq!(c.check("eggplant", &no_eggs), DietCheck::Compatible);
+        assert_eq!(
+            c.check("oyster mushrooms", &vegetarian),
+            DietCheck::Compatible
+        );
+        assert_eq!(c.check("beef tomatoes", &vegetarian), DietCheck::Compatible);
+        assert_eq!(c.check("water chestnuts", &no_nuts), DietCheck::Compatible);
+        assert_eq!(c.check("vegetable stock", &vegan), DietCheck::Compatible);
+    }
+
+    #[test]
+    fn a_stock_of_unknown_origin_is_unverified() {
+        let c = cat();
+        let vegetarian = DietProfile::new(Diet::Vegetarian);
+        assert_eq!(c.check("stock cube", &vegetarian), DietCheck::Unverified);
+        assert_eq!(c.check("bouillon", &vegetarian), DietCheck::Unverified);
+    }
+
+    /// An alias that normalisation reduces to one word ("garlic clove"
+    /// becomes "garlic") must end up as a name its row already has. Otherwise the
+    /// leftover word becomes a name of its own: "mixed leaves" once turned
+    /// every "mixed ..." into lettuce.
+    #[test]
+    fn no_alias_is_reduced_to_a_stray_word() {
+        for (name, aliases, _, _) in DATA {
+            let all: Vec<&str> = std::iter::once(*name)
+                .chain(aliases.iter().copied())
+                .collect();
+            let kept_whole: Vec<String> = all
+                .iter()
+                .filter(|raw| tokens(raw).len() >= raw.split_whitespace().count())
+                .map(|raw| normalise(raw))
+                .collect();
+            for raw in &all {
+                let reduced = normalise(raw);
+                assert!(
+                    reduced.contains(' ') || kept_whole.contains(&reduced),
+                    "{raw:?} is reduced to {reduced:?}, which {name:?} is not otherwise called"
+                );
+            }
+        }
     }
 
     #[test]

@@ -36,7 +36,17 @@ impl DatabaseKeyStore for KeyFile {
             Err(_) => {}
         }
         let key = DatabaseKey::generate()?;
-        write_private(&self.0, key.to_hex().as_bytes())?;
+        // Written beside, then renamed: a crash midway leaves no empty key
+        // file, which would refuse every later start.
+        let mut partial = self.0.clone().into_os_string();
+        partial.push(".partial");
+        let partial = PathBuf::from(partial);
+        match std::fs::remove_file(&partial) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(storage(e)),
+            _ => {}
+        }
+        write_private(&partial, key.to_hex().as_bytes())?;
+        std::fs::rename(&partial, &self.0).map_err(storage)?;
         Ok(key)
     }
 }
@@ -85,9 +95,16 @@ impl DatabaseKeyStore for OsKeychain {
 ///
 /// Once a key file exists it is always used, even if a keychain appears
 /// later: the file holds the key the database was encrypted with.
+///
+/// The key file is only started for a new database. When a database exists
+/// and has no key file, its key is in the keychain: a keychain that fails
+/// (locked, session without one) is then an error, not a reason to make
+/// another key the database could not be read with.
 pub struct KeychainOrFile {
     pub keychain: Box<dyn DatabaseKeyStore>,
     pub file: KeyFile,
+    /// The database file the key is for.
+    pub database: PathBuf,
 }
 
 impl DatabaseKeyStore for KeychainOrFile {
@@ -97,6 +114,10 @@ impl DatabaseKeyStore for KeychainOrFile {
         }
         match self.keychain.load_or_create() {
             Ok(key) => Ok(key),
+            Err(e) if self.database.exists() => Err(AppError::Storage(format!(
+                "the keychain holding the database key cannot be reached ({e}). \
+                 Nothing was changed: unlock the keychain and start Larder again"
+            ))),
             Err(e) => {
                 eprintln!(
                     "larder: no usable keychain ({e}); keeping the database key in {}",
@@ -108,10 +129,11 @@ impl DatabaseKeyStore for KeychainOrFile {
     }
 }
 
-/// The store used outside Android. `LARDER_KEY_FILE` forces a key file at
-/// that path (for tests and machines without a keychain).
+/// The store used outside Android, for the database file at `database`.
+/// `LARDER_KEY_FILE` forces a key file at that path (for tests and machines
+/// without a keychain).
 #[cfg(not(target_os = "android"))]
-pub fn default_key_store() -> Box<dyn DatabaseKeyStore> {
+pub fn default_key_store(database: &Path) -> Box<dyn DatabaseKeyStore> {
     if let Ok(path) = std::env::var("LARDER_KEY_FILE") {
         return Box::new(KeyFile(PathBuf::from(path)));
     }
@@ -126,10 +148,12 @@ pub fn default_key_store() -> Box<dyn DatabaseKeyStore> {
         Box::new(KeychainOrFile {
             keychain: Box::new(OsKeychain),
             file,
+            database: database.to_path_buf(),
         })
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
     {
+        let _ = database;
         Box::new(file)
     }
 }
@@ -189,14 +213,41 @@ mod tests {
         let fallback = KeychainOrFile {
             keychain: Box::new(Broken),
             file: KeyFile(path.clone()),
+            database: dir.join("larder.db"),
         };
         let key = fallback.load_or_create().unwrap();
         // A keychain that works later must not replace the file's key.
         let later = KeychainOrFile {
             keychain: Box::new(Fixed(DatabaseKey::generate().unwrap())),
             file: KeyFile(path),
+            database: dir.join("larder.db"),
         };
         assert_eq!(later.load_or_create().unwrap(), key);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failing_keychain_never_gives_an_existing_database_another_key() {
+        let dir = temp_dir();
+        std::fs::write(dir.join("larder.db"), "encrypted with the keychain's key").unwrap();
+        let store = KeychainOrFile {
+            keychain: Box::new(Broken),
+            file: KeyFile(dir.join("db.key")),
+            database: dir.join("larder.db"),
+        };
+        assert!(store.load_or_create().is_err());
+        assert!(!dir.join("db.key").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_file_left_half_written_does_not_block_the_next_start() {
+        let dir = temp_dir();
+        std::fs::write(dir.join("db.key.partial"), "").unwrap();
+        let file = KeyFile(dir.join("db.key"));
+        let key = file.load_or_create().unwrap();
+        assert_eq!(file.load_or_create().unwrap(), key);
+        assert!(!dir.join("db.key.partial").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -207,6 +258,7 @@ mod tests {
         let store = KeychainOrFile {
             keychain: Box::new(Fixed(wanted.clone())),
             file: KeyFile(dir.join("db.key")),
+            database: dir.join("larder.db"),
         };
         assert_eq!(store.load_or_create().unwrap(), wanted);
         assert!(!dir.join("db.key").exists());

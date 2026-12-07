@@ -48,7 +48,9 @@ Saving an online recipe stores the whole recipe locally, not a link. It is there
 
 **Why.** Rows are small and independent (one pantry item, one list line). When two people edit the same row at once, keeping the later edit is what people expect, and the logic is simple enough to test exhaustively.
 
-**Cost.** It trusts device clocks. A phone whose clock is far off can overwrite newer changes.
+**Cost.** It trusts device clocks. A phone whose clock is far off can overwrite newer changes. Three things bound the damage: a local edit is always dated after the version it replaces, so a slow clock does not make an edit lose against what the device has already seen; the server dates no record more than a day ahead of its own clock; and a device whose edit lost is given the winning version in the answer to its push, so every device ends with the same data. In the first version a losing device kept its own version for good.
+
+**A record the app cannot read** (written by a newer version: a new unit, a new field value) is left aside and counted, and the user is told. It is not fetched again by itself after an update of the app; signing out and in again fetches everything.
 
 **Rejected.** CRDTs: they solve concurrent edits to shared structures, which a shopping list does not have, at a large cost in complexity.
 
@@ -56,7 +58,7 @@ Saving an online recipe stores the whole recipe locally, not a link. It is there
 
 The request and response types of the server's API live in `larder-api-types`, in the server repository, and the app depends on it. If one side changes the API, the other stops compiling.
 
-The app takes the crate as a git dependency pinned to a tag of the server repository (`tag = "v0.2.0"` in `Cargo.toml`). The app then builds from a lone clone, its CI does not need the server, and each app commit records which contract version it was built against. A change on the server side cannot break the app until the app chooses to upgrade.
+The app takes the crate as a git dependency pinned to a tag of the server repository (`tag = "v0.3.0"` in `Cargo.toml`). The app then builds from a lone clone, its CI does not need the server, and each app commit records which contract version it was built against. A change on the server side cannot break the app until the app chooses to upgrade.
 
 Upgrading the contract: change `crates/api-types` in the server, push a new tag, bump the tag in the app's `Cargo.toml`, and fix whatever stops compiling. During such work a local, git-ignored `.cargo/config.toml` can patch the dependency to `../larder-server/crates/api-types` (see the README).
 
@@ -124,6 +126,8 @@ The 256-bit database key is random and is never derived from a password: the use
 
 Backups are turned off in the Android manifest (`allowBackup="false"`), so the files do not go to cloud or `adb` backups at all.
 
-**If the key is lost** (data restored on another phone, Keystore reset, a database from before encryption), the unreadable file is renamed `larder.db.unreadable`, the app starts empty and says so. Anything shared with the household comes back by signing in again; what was only on this device is lost.
+**If the key is lost** (data restored on another phone, Keystore reset, a database from before encryption), the unreadable file is renamed `larder.db.unreadable-<time>` (an earlier one is never replaced), the app starts empty and says so. Anything shared with the household comes back by signing in again; what was only on this device is lost.
+
+**A key store that fails is not a lost key.** A keychain that is locked, or an Android Keystore that is not ready, would otherwise look the same as a lost key and get the database set aside for nothing. So a new key is made only when the old one is certainly gone: on Android when the Keystore no longer holds the wrapping key or it no longer fits the stored key, on desktop when no database exists yet. In every other case the app stops with a message and changes nothing.
 
 **Rejected.** A password typed at each start (safer against someone holding the unlocked phone, but nobody wants that for a shopping list); the key in the same directory as the database on Android (would protect nothing).

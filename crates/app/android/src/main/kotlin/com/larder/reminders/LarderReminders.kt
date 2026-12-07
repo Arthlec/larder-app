@@ -38,7 +38,11 @@ class LarderReminders(private val activity: Activity) {
     fun notifyNow(title: String, body: String): Int =
         if (Reminders.show(context, title, body)) 1 else 0
 
-    /** Asks for the notification permission (Android 13 and later), once. */
+    /**
+     * Asks for the notification permission (Android 13 and later) if it is
+     * not granted. Called at each launch; Android itself stops showing the
+     * question after it was refused twice.
+     */
     fun requestPermission() {
         if (Build.VERSION.SDK_INT < 33) return
         val granted = ContextCompat.checkSelfPermission(

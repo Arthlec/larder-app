@@ -19,13 +19,16 @@ pub(crate) fn network(e: reqwest::Error) -> AppError {
 
 /// Client for the recipe providers: HTTPS only (an API key can travel in
 /// the query string), checked against the bundled public roots.
-pub(crate) fn client() -> reqwest::Client {
+///
+/// Fails if the client cannot be built: falling back to a default client
+/// would drop the HTTPS-only rule and the timeout without a word.
+pub(crate) fn client() -> AppResult<reqwest::Client> {
     reqwest::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(15))
         .user_agent(concat!("larder/", env!("CARGO_PKG_VERSION")))
         .build()
-        .unwrap_or_default()
+        .map_err(network)
 }
 
 pub struct ReqwestHttp {
@@ -33,14 +36,8 @@ pub struct ReqwestHttp {
 }
 
 impl ReqwestHttp {
-    pub fn new() -> Self {
-        Self { client: client() }
-    }
-}
-
-impl Default for ReqwestHttp {
-    fn default() -> Self {
-        Self::new()
+    pub fn new() -> AppResult<Self> {
+        Ok(Self { client: client()? })
     }
 }
 
@@ -85,7 +82,7 @@ impl<H: HttpGet> HttpGet for CachedHttp<H> {
             return Ok(body);
         }
         let body = self.inner.get(url).await?;
-        self.db.cache_put(&key, &body)?;
+        self.db.cache_put(&key, &body, self.max_age_ms)?;
         Ok(body)
     }
 }

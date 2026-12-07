@@ -20,8 +20,9 @@ use larder_infrastructure::db_key::default_key_store;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args().nth(1).ok_or("usage: seed <data-dir>")?;
     // The same key the app will use on this machine.
-    let key = default_key_store().load_or_create()?;
-    let db = Database::open(&PathBuf::from(dir).join("larder.db"), &key)?;
+    let path = PathBuf::from(dir).join("larder.db");
+    let key = default_key_store(&path).load_or_create()?;
+    let db = Database::open(&path, &key)?;
     let catalogue = IngredientCatalogue::bundled();
     let today = Local::now().date_naive();
 

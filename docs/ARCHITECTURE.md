@@ -62,6 +62,8 @@ Notable behaviours decided here rather than in the UI:
 - An online result that is already saved as a favourite is shown once, as the offline copy.
 - `ReminderService` sends at most one reminder a day and only records it once the notification succeeded. `plan(days)` computes the text each coming day would show from the current pantry; `reschedule()` hands the next 14 days to the platform scheduler.
 - `SyncService` pushes in batches and marks each batch as sent immediately, so an interrupted sync does not resend everything.
+- A device that finds itself without a household asks the server before giving up: creating or joining may have succeeded in a request whose answer was lost.
+- Only a 401 for the token currently stored ends the session; an answer about an earlier session, or any other refusal, does not.
 
 ## infrastructure
 
@@ -84,9 +86,11 @@ Screens re-read their data when a global revision counter changes, which every s
 
 Each entity has a UUID (v7 for local entities, v5 derived from the provider id for online recipes, so the same favourite has the same id on every device).
 
-- A local write stamps `updated_at` and sets `dirty`.
-- **Push:** dirty rows are sent; the server keeps a row only if it is newer than what it has.
-- **Pull:** the server returns rows changed since the device's cursor; the device applies a row only if it is newer than its own copy.
+- A local write stamps `updated_at` and sets `dirty`. The stamp is the device's clock, but always later than the version being replaced, so a device whose clock is behind does not date its edit before the version it has just received.
+- **Push:** dirty rows are sent, in requests of at most 200 rows and 4 MiB. The server keeps a row only if it is newer than what it has, and answers with its own version of every row it did not keep as sent. The device takes those versions in place of its own (unless the row was edited again meanwhile): no pull would bring them, since their change numbers are below the device's cursor.
+- **Pull:** the server returns rows changed since the device's cursor; the device applies a row only if it is newer than its own copy, and stores the new cursor in the same transaction. A row this version of the app cannot read (written by a newer one) is left aside and counted, and the sync goes on.
+- A push that fails does not prevent the pull.
 - Deletions are tombstones and travel the same way.
+- One sync runs at a time; a request made meanwhile is served when it ends.
 
-Joining a household (or signing in on a device that has one) marks all local rows dirty and rewinds the cursor, so existing data is merged in both directions.
+Joining a household (or signing in on a device that has one) marks all local rows dirty and rewinds the cursor, so existing data is merged in both directions. The same happens when the server turns out to be another database than the one the cursor belongs to (a backup was restored): every pull carries the database's name and its latest change number, and the device starts over when the name differs or the number is below its cursor. What the restored server lost comes back from the devices.
