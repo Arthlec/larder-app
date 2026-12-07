@@ -6,8 +6,10 @@ mod spoonacular;
 use std::sync::Arc;
 use std::time::Duration;
 
+use larder_application::error::AppResult;
 use larder_application::ports::{CatalogSelector, RecipeCatalog};
 use larder_application::settings::{RecipeProvider, Settings};
+use larder_domain::IngredientCatalogue;
 
 use crate::http::{CachedHttp, HttpGet, ReqwestHttp};
 use crate::sqlite::Database;
@@ -22,13 +24,15 @@ const CACHE_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// Builds the catalogue for the provider chosen in Settings.
 pub struct ProviderSelector {
     http: Arc<dyn HttpGet>,
+    catalogue: Arc<IngredientCatalogue>,
 }
 
 impl ProviderSelector {
-    pub fn new(db: Database) -> Self {
-        Self {
-            http: Arc::new(CachedHttp::new(ReqwestHttp::new(), db, CACHE_FOR)),
-        }
+    pub fn new(db: Database, catalogue: Arc<IngredientCatalogue>) -> AppResult<Self> {
+        Ok(Self {
+            http: Arc::new(CachedHttp::new(ReqwestHttp::new()?, db, CACHE_FOR)),
+            catalogue,
+        })
     }
 }
 
@@ -44,7 +48,10 @@ impl CatalogSelector for ProviderSelector {
                 Arc::new(SpoonacularCatalog::new(self.http.clone(), key))
             }
             // Spoonacular without a key cannot work: use the keyless provider.
-            _ => Arc::new(MealDbCatalog::new(self.http.clone())),
+            _ => Arc::new(MealDbCatalog::new(
+                self.http.clone(),
+                self.catalogue.clone(),
+            )),
         }
     }
 }

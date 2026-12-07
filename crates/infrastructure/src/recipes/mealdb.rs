@@ -4,6 +4,11 @@
 //! summaries, so a search is: one `filter` call per pantry ingredient, keep
 //! the meals that came up most often, then one `lookup` call per meal for the
 //! full recipe. It has no diet filter; the domain checks diets itself.
+//!
+//! `filter` only answers to TheMealDB's own ingredient names ("Prawns",
+//! "Spring Onions", "Chicken Stock"), not to the app's ("prawn", "spring
+//! onion", "meat stock"). Its ingredient list is therefore fetched first and
+//! each pantry ingredient is translated through the shared catalogue.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,7 +17,10 @@ use async_trait::async_trait;
 use futures::future::join_all;
 use larder_application::error::{AppError, AppResult};
 use larder_application::ports::{CatalogQuery, RecipeCatalog};
-use larder_domain::{Recipe, RecipeIngredient, RecipeSource, id_for_external};
+use larder_domain::catalogue::normalise;
+use larder_domain::{
+    IngredientCatalogue, IngredientKey, Recipe, RecipeIngredient, RecipeSource, id_for_external,
+};
 use serde::Deserialize;
 
 use crate::http::HttpGet;
@@ -24,15 +32,50 @@ const BASE: &str = "https://www.themealdb.com/api/json/v1/1";
 const MAX_INGREDIENTS: usize = 6;
 /// Full recipes fetched per search.
 const MAX_RECIPES: usize = 15;
+/// TheMealDB names searched for one pantry ingredient: "meat stock" is both
+/// its "Chicken Stock" and its "Beef Stock".
+const MAX_NAMES_PER_INGREDIENT: usize = 2;
 
 pub struct MealDbCatalog {
     http: Arc<dyn HttpGet>,
+    catalogue: Arc<IngredientCatalogue>,
 }
 
 impl MealDbCatalog {
-    pub fn new(http: Arc<dyn HttpGet>) -> Self {
-        Self { http }
+    pub fn new(http: Arc<dyn HttpGet>, catalogue: Arc<IngredientCatalogue>) -> Self {
+        Self { http, catalogue }
     }
+
+    /// TheMealDB's names for each of the app's ingredient keys, best first.
+    /// Empty when its ingredient list cannot be had: the search then goes
+    /// on with the app's own names, which TheMealDB knows in part.
+    async fn provider_names(&self) -> HashMap<IngredientKey, Vec<String>> {
+        let listed = match self.http.get(&ingredient_list_url()).await {
+            Ok(body) => parse::<ListedIngredient>(&body).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let mut names: HashMap<IngredientKey, Vec<String>> = HashMap::new();
+        for ingredient in listed {
+            let key = self.catalogue.key(&ingredient.name);
+            names.entry(key).or_default().push(ingredient.name);
+        }
+        for (key, candidates) in &mut names {
+            // The name that is the ingredient itself before its varieties.
+            candidates.sort_by_key(|name| normalise(name) != key.as_str());
+            candidates.truncate(MAX_NAMES_PER_INGREDIENT);
+        }
+        names
+    }
+}
+
+#[derive(Deserialize)]
+struct ListedIngredient {
+    #[serde(rename = "strIngredient")]
+    name: String,
+}
+
+pub(crate) fn ingredient_list_url() -> String {
+    format!("{BASE}/list.php?i=list")
 }
 
 #[derive(Deserialize)]
@@ -104,11 +147,22 @@ fn parse<T: for<'de> Deserialize<'de>>(body: &str) -> AppResult<Vec<T>> {
 #[async_trait]
 impl RecipeCatalog for MealDbCatalog {
     async fn search(&self, query: &CatalogQuery) -> AppResult<Vec<Recipe>> {
-        let ingredients: Vec<&String> = query.ingredients.iter().take(MAX_INGREDIENTS).collect();
+        let provider_names = self.provider_names().await;
+        let names: Vec<String> = query
+            .ingredients
+            .iter()
+            .take(MAX_INGREDIENTS)
+            .flat_map(
+                |ingredient| match provider_names.get(&self.catalogue.key(ingredient)) {
+                    Some(names) => names.clone(),
+                    None => vec![ingredient.clone()],
+                },
+            )
+            .collect();
         let filters = join_all(
-            ingredients
+            names
                 .iter()
-                .map(|i| async move { self.http.get(&filter_url(i)).await }),
+                .map(|name| async move { self.http.get(&filter_url(name)).await }),
         )
         .await;
 
@@ -166,6 +220,10 @@ mod tests {
     const LOOKUP: &str = include_str!("../../tests/fixtures/mealdb_lookup_52772.json");
     const FILTER_EGG: &str = include_str!("../../tests/fixtures/mealdb_filter_egg.json");
     const FILTER_NONE: &str = include_str!("../../tests/fixtures/mealdb_filter_none.json");
+
+    fn catalogue() -> Arc<IngredientCatalogue> {
+        Arc::new(IngredientCatalogue::bundled())
+    }
 
     fn query(ingredients: &[&str]) -> CatalogQuery {
         CatalogQuery {
@@ -239,7 +297,7 @@ mod tests {
             .with(&lookup_url("1"), &lookup_body("1", "One"))
             .with(&lookup_url("2"), &lookup_body("2", "Two"))
             .with(&lookup_url("3"), &lookup_body("3", "Three"));
-        let catalog = MealDbCatalog::new(Arc::new(http));
+        let catalog = MealDbCatalog::new(Arc::new(http), catalogue());
         let found = catalog.search(&query(&["egg", "rice"])).await.unwrap();
         let titles: Vec<_> = found.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(titles, ["Two", "One", "Three"]);
@@ -249,7 +307,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_ingredient_yields_no_results_not_an_error() {
         let http = FakeHttp::default().with(&filter_url("zzz"), FILTER_NONE);
-        let catalog = MealDbCatalog::new(Arc::new(http));
+        let catalog = MealDbCatalog::new(Arc::new(http), catalogue());
         assert!(catalog.search(&query(&["zzz"])).await.unwrap().is_empty());
     }
 
@@ -258,14 +316,14 @@ mod tests {
         let http = FakeHttp::default()
             .with(&filter_url("egg"), &filter_body(&["1"]))
             .with(&lookup_url("1"), &lookup_body("1", "One"));
-        let catalog = MealDbCatalog::new(Arc::new(http));
+        let catalog = MealDbCatalog::new(Arc::new(http), catalogue());
         let found = catalog.search(&query(&["egg", "rice"])).await.unwrap();
         assert_eq!(found.len(), 1);
     }
 
     #[tokio::test]
     async fn search_fails_when_every_request_fails() {
-        let catalog = MealDbCatalog::new(Arc::new(FakeHttp::default()));
+        let catalog = MealDbCatalog::new(Arc::new(FakeHttp::default()), catalogue());
         let err = catalog.search(&query(&["egg", "rice"])).await.unwrap_err();
         assert!(matches!(err, AppError::Network(_)));
     }
@@ -275,7 +333,7 @@ mod tests {
         let http = FakeHttp::default()
             .with(&filter_url("egg"), &filter_body(&["1", "2"]))
             .with(&lookup_url("2"), &lookup_body("2", "Two"));
-        let catalog = MealDbCatalog::new(Arc::new(http));
+        let catalog = MealDbCatalog::new(Arc::new(http), catalogue());
         let found = catalog.search(&query(&["egg"])).await.unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Two");
@@ -284,19 +342,88 @@ mod tests {
     #[tokio::test]
     async fn only_the_most_urgent_ingredients_are_searched() {
         let http = Arc::new(FakeHttp::default());
-        let catalog = MealDbCatalog::new(http.clone());
+        let catalog = MealDbCatalog::new(http.clone(), catalogue());
         let many: Vec<String> = (0..20).map(|i| format!("i{i}")).collect();
         let names: Vec<&str> = many.iter().map(String::as_str).collect();
         let _ = catalog.search(&query(&names)).await;
-        assert_eq!(http.requested().len(), MAX_INGREDIENTS);
+        let filters = http
+            .requested()
+            .iter()
+            .filter(|url| url.contains("filter.php"))
+            .count();
+        assert_eq!(filters, MAX_INGREDIENTS);
+    }
+
+    fn ingredient_list(names: &[&str]) -> String {
+        let meals: Vec<_> = names
+            .iter()
+            .map(|name| serde_json::json!({"idIngredient": "1", "strIngredient": name}))
+            .collect();
+        serde_json::json!({ "meals": meals }).to_string()
+    }
+
+    #[tokio::test]
+    async fn ingredients_are_searched_under_the_names_themealdb_uses() {
+        let http = Arc::new(
+            FakeHttp::default()
+                .with(
+                    &ingredient_list_url(),
+                    &ingredient_list(&[
+                        "Beef Stock",
+                        "Prawns",
+                        "King Prawns",
+                        "Tiger Prawns",
+                        "Spring Onions",
+                        "Chicken Stock",
+                    ]),
+                )
+                .with(&filter_url("Prawns"), &filter_body(&["1"]))
+                .with(&lookup_url("1"), &lookup_body("1", "One")),
+        );
+        let catalog = MealDbCatalog::new(http.clone(), catalogue());
+        let found = catalog
+            .search(&query(&[
+                "prawn",
+                "spring onion",
+                "meat stock",
+                "dragon fruit",
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        let searched: Vec<String> = http
+            .requested()
+            .into_iter()
+            .filter(|url| url.contains("filter.php"))
+            .collect();
+        assert_eq!(
+            searched,
+            [
+                // The ingredient itself first, then one variety.
+                filter_url("Prawns"),
+                filter_url("King Prawns"),
+                filter_url("Spring Onions"),
+                filter_url("Beef Stock"),
+                filter_url("Chicken Stock"),
+                // Unknown to TheMealDB: asked as the app names it.
+                filter_url("dragon fruit"),
+            ]
+        );
     }
 
     /// Talks to the real API. Run with `cargo test -- --ignored`.
     #[tokio::test]
     #[ignore = "needs internet"]
     async fn live_search_returns_recipes() {
-        let catalog = MealDbCatalog::new(Arc::new(crate::http::ReqwestHttp::new()));
-        let found = catalog.search(&query(&["egg", "rice"])).await.unwrap();
+        let catalog = MealDbCatalog::new(
+            Arc::new(crate::http::ReqwestHttp::new().unwrap()),
+            catalogue(),
+        );
+        // Names TheMealDB does not know as the app writes them.
+        let found = catalog
+            .search(&query(&["courgette", "prawn", "spring onion"]))
+            .await
+            .unwrap();
         assert!(!found.is_empty());
         assert!(found.iter().all(|r| !r.ingredients.is_empty()));
     }
@@ -304,7 +431,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_answer_is_reported() {
         let http = FakeHttp::default().with(&filter_url("egg"), "<html>down</html>");
-        let catalog = MealDbCatalog::new(Arc::new(http));
+        let catalog = MealDbCatalog::new(Arc::new(http), catalogue());
         let err = catalog.search(&query(&["egg"])).await.unwrap_err();
         assert!(matches!(err, AppError::Remote(_)));
     }

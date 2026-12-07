@@ -263,9 +263,18 @@ impl Database {
             .map_err(storage)
     }
 
-    pub(crate) fn cache_put(&self, key: &str, body: &str) -> AppResult<()> {
+    /// Stores a response and drops those older than `max_age_ms`, which
+    /// `cache_get` would no longer serve: the table stays as small as a
+    /// day's searches.
+    pub(crate) fn cache_put(&self, key: &str, body: &str, max_age_ms: i64) -> AppResult<()> {
         let now = self.now_ms();
-        self.conn()
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM http_cache WHERE fetched_at < ?1",
+            params![now - max_age_ms],
+        )
+        .map_err(storage)?;
+        conn
             .execute(
                 "INSERT INTO http_cache(key, body, fetched_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO UPDATE SET body = excluded.body, fetched_at = excluded.fetched_at",

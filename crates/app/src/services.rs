@@ -55,7 +55,7 @@ impl Services {
                 settings_repo.clone(),
                 clock.clone(),
                 catalogue.clone(),
-                Arc::new(ProviderSelector::new(db.clone())),
+                Arc::new(ProviderSelector::new(db.clone(), catalogue.clone())?),
             ),
             reminders: ReminderService::new(
                 pantry.clone(),

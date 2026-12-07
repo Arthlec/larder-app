@@ -301,11 +301,28 @@ fn key_hex_round_trips_and_is_not_printed() {
 #[test]
 fn http_cache_expires() {
     let (db, now) = db();
-    db.cache_put("k", "body").unwrap();
+    db.cache_put("k", "body", 500).unwrap();
     assert_eq!(db.cache_get("k", 500).unwrap().as_deref(), Some("body"));
     now.store(1_600, Ordering::SeqCst);
     assert_eq!(db.cache_get("k", 500).unwrap(), None);
     assert_eq!(db.cache_get("other", 500).unwrap(), None);
+}
+
+#[test]
+fn storing_a_response_drops_the_expired_ones() {
+    let (db, now) = db();
+    db.cache_put("old", "body", 500).unwrap();
+    now.store(1_600, Ordering::SeqCst);
+    db.cache_put("new", "body", 500).unwrap();
+    let kept: Vec<String> = db
+        .conn()
+        .prepare("SELECT key FROM http_cache")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(kept, ["new"]);
 }
 
 // --- sync store -----------------------------------------------------------

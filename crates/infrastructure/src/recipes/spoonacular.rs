@@ -68,7 +68,8 @@ struct Found {
 #[serde(rename_all = "camelCase")]
 struct Info {
     id: u64,
-    title: String,
+    #[serde(default)]
+    title: Option<String>,
     #[serde(default)]
     image: Option<String>,
     #[serde(default)]
@@ -89,7 +90,8 @@ struct Info {
 
 #[derive(Deserialize)]
 struct Ingredient {
-    name: String,
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     amount: Option<f64>,
     #[serde(default)]
@@ -117,21 +119,22 @@ impl Info {
         let ingredients: Vec<RecipeIngredient> = self
             .extended_ingredients
             .into_iter()
-            .filter(|i| !i.name.trim().is_empty())
-            .map(|i| {
+            .filter_map(|i| {
+                let name = i.name.filter(|name| !name.trim().is_empty())?;
                 let measure = match (i.amount, i.unit.as_deref().unwrap_or("").trim()) {
                     (Some(amount), unit) => format!("{} {unit}", trim_number(amount)),
                     (None, unit) => unit.to_string(),
                 };
-                RecipeIngredient::new(&i.name, &measure)
+                Some(RecipeIngredient::new(&name, &measure))
             })
             .collect();
-        if ingredients.is_empty() || self.title.trim().is_empty() {
+        let title = self.title.unwrap_or_default().trim().to_string();
+        if ingredients.is_empty() || title.is_empty() {
             return None;
         }
         Some(Recipe {
             id: id_for_external(&external_id),
-            title: self.title.trim().to_string(),
+            title,
             source: RecipeSource::Online,
             ingredients,
             instructions: strip_html(self.instructions.as_deref().unwrap_or("")),
@@ -149,7 +152,7 @@ fn trim_number(n: f64) -> String {
 }
 
 /// Instructions arrive as HTML (`<ol><li>..</li></ol>`); keep the text, one
-/// step per line.
+/// step per line, with `&amp;` and the like turned back into characters.
 fn strip_html(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;
@@ -162,8 +165,15 @@ fn strip_html(html: &str) -> String {
             }
             (true, '>') => {
                 in_tag = false;
-                let name = tag.trim_start_matches('/').to_lowercase();
-                if ["li", "p", "br", "br/", "ol", "ul"].contains(&name.trim()) {
+                // The name only: `<li class="step">` is still a list item.
+                let name = tag
+                    .trim_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('/')
+                    .to_lowercase();
+                if ["li", "p", "br", "ol", "ul", "div"].contains(&name.as_str()) {
                     out.push('\n');
                 }
             }
@@ -171,6 +181,19 @@ fn strip_html(html: &str) -> String {
             (false, c) => out.push(c),
         }
     }
+    // `&amp;` last, so "&amp;lt;" stays the text "&lt;".
+    let out = [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&nbsp;", " "),
+        ("&amp;", "&"),
+    ]
+    .iter()
+    .fold(out, |text, (entity, character)| {
+        text.replace(entity, character)
+    });
     out.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -195,8 +218,10 @@ impl RecipeCatalog for SpoonacularCatalog {
             return Ok(Vec::new());
         }
         let body = self.http.get(&self.bulk_url(&ids)).await?;
-        Ok(parse::<Vec<Info>>(&body)?
+        // One recipe at a time: a single odd record must not lose the rest.
+        Ok(parse::<Vec<serde_json::Value>>(&body)?
             .into_iter()
+            .filter_map(|recipe| serde_json::from_value::<Info>(recipe).ok())
             .filter(|info| info.fits(&query.profile))
             .filter_map(Info::into_recipe)
             .collect())
@@ -266,6 +291,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_odd_record_does_not_lose_the_others() {
+        let c = catalog(FakeHttp::default());
+        let query = query(DietProfile::new(Diet::Omnivore));
+        let bulk = r#"[
+          {"id": 11, "title": null, "extendedIngredients": [{"name": "rice"}]},
+          {"id": "not a number", "title": "Broken"},
+          {"id": 13, "title": "Rice bowl",
+           "extendedIngredients": [{"name": null}, {"name": "rice", "amount": 1.0, "unit": "cup"}]}
+        ]"#;
+        let http = FakeHttp::default()
+            .with(&c.find_url(&query.ingredients), FOUND)
+            .with(&c.bulk_url(&[11, 12]), bulk);
+        let found = catalog(http).search(&query).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Rice bowl");
+        assert_eq!(
+            found[0].ingredients,
+            [RecipeIngredient::new("rice", "1 cup")]
+        );
+    }
+
+    #[tokio::test]
     async fn maps_details_to_online_recipes() {
         let found = search(DietProfile::new(Diet::Omnivore)).await;
         assert_eq!(found.len(), 2);
@@ -282,7 +329,7 @@ mod tests {
             RecipeIngredient::new("coconut milk", "0.5 cup")
         );
         assert_eq!(curry.ingredients[2], RecipeIngredient::new("salt", "1"));
-        assert_eq!(curry.instructions, "Chop the veg.\nSimmer &amp; serve.");
+        assert_eq!(curry.instructions, "Chop the veg.\nSimmer & serve.");
         assert_eq!(
             curry.source_url.as_deref(),
             Some("https://example.org/curry")
@@ -339,6 +386,16 @@ mod tests {
         assert_eq!(trim_number(0.5), "0.5");
         assert_eq!(trim_number(1.0 / 3.0), "0.33");
         assert_eq!(strip_html("Plain text."), "Plain text.");
+        assert_eq!(
+            strip_html(
+                r#"<ol><li class="step">Whisk</li><li class="step">Bake at 180&nbsp;C</li></ol>"#
+            ),
+            "Whisk\nBake at 180 C"
+        );
+        assert_eq!(
+            strip_html("Salt &amp; pepper, &lt;1 tsp, it&#39;s &quot;done&quot;"),
+            "Salt & pepper, <1 tsp, it's \"done\""
+        );
         assert_eq!(
             strip_html("<p>One</p><p>Two<br/>Three</p>"),
             "One\nTwo\nThree"
