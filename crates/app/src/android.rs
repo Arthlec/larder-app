@@ -15,7 +15,7 @@ use larder_infrastructure::DatabaseKey;
 use larder_infrastructure::db_key::DatabaseKeyStore;
 use larder_infrastructure::plan_json;
 use manganis::jni::JNIEnv;
-use manganis::jni::objects::{GlobalRef, JClass, JObject, JValue};
+use manganis::jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 
 mod ffi {
     // The macro also records this folder so dx bundles it as a Gradle module.
@@ -105,6 +105,33 @@ fn instantiate(
         )
         .map_err(e("constructor"))?;
     env.new_global_ref(object).map_err(e("global ref"))
+}
+
+/// The app's private files directory, as Android gives it for this user:
+/// a work profile or a secondary user does not live under `/data/data`.
+/// `None` if Android cannot be asked.
+pub fn files_dir() -> Option<std::path::PathBuf> {
+    manganis::android::with_activity(|env, activity| {
+        let dir = files_dir_of(env, activity);
+        if dir.is_none() {
+            // Leave no pending Java exception behind for the next JNI call.
+            let _ = env.exception_clear();
+        }
+        dir
+    })
+}
+
+fn files_dir_of(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> Option<std::path::PathBuf> {
+    let dir = env
+        .call_method(activity, "getFilesDir", "()Ljava/io/File;", &[])
+        .and_then(|v| v.l())
+        .ok()?;
+    let path = env
+        .call_method(&dir, "getAbsolutePath", "()Ljava/lang/String;", &[])
+        .and_then(|v| v.l())
+        .ok()?;
+    let path: String = env.get_string(&JString::from(path)).ok()?.into();
+    Some(std::path::PathBuf::from(path))
 }
 
 fn failed(message: String) -> AppError {

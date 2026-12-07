@@ -4,6 +4,8 @@ mod recipes;
 mod settings;
 mod shopping;
 
+use std::sync::OnceLock;
+
 use dioxus::prelude::*;
 use larder_application::error::{AppError, AppResult};
 
@@ -91,6 +93,37 @@ pub fn start_tab() -> String {
     std::env::var("LARDER_START_TAB").unwrap_or_default()
 }
 
+/// Why the app could not start, for [`StartupFailure`].
+static STARTUP_FAILURE: OnceLock<String> = OnceLock::new();
+
+pub fn fail_to_start(reason: String) {
+    let _ = STARTUP_FAILURE.set(reason);
+}
+
+/// Shown instead of the app when its storage cannot be opened. It uses no
+/// service: there is none.
+#[component]
+pub fn StartupFailure() -> Element {
+    let reason = STARTUP_FAILURE.get().cloned().unwrap_or_default();
+    rsx! {
+        style { {CSS} }
+        main { class: "screen",
+            Failure { title: "Larder cannot start", reason }
+        }
+    }
+}
+
+#[component]
+fn Failure(title: String, reason: String) -> Element {
+    rsx! {
+        section { class: "card alert",
+            h2 { "{title}" }
+            p { "{reason}" }
+            p { class: "sub", "Nothing was changed. Close Larder and start it again." }
+        }
+    }
+}
+
 #[component]
 pub fn App() -> Element {
     let _ = REV();
@@ -99,14 +132,20 @@ pub fn App() -> Element {
             notice(message.clone());
         }
     });
-    let onboarding = svc().settings.needs_onboarding().unwrap_or(false);
+    // A diet that cannot be read is not "no diet": going on would suggest
+    // dishes as if the user ate everything.
+    let onboarding = svc().settings.needs_onboarding();
 
     rsx! {
         style { {CSS} }
-        if onboarding {
-            onboarding::Onboarding {}
-        } else {
-            Shell {}
+        match onboarding {
+            Ok(true) => rsx! { onboarding::Onboarding {} },
+            Ok(false) => rsx! { Shell {} },
+            Err(e) => rsx! {
+                main { class: "screen",
+                    Failure { title: "Larder cannot read its settings", reason: e.to_string() }
+                }
+            },
         }
         if let Some(message) = NOTICE() {
             div { class: "notice", onclick: move |_| *NOTICE.write() = None,

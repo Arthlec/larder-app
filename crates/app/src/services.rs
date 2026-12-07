@@ -119,8 +119,10 @@ fn data_dir() -> PathBuf {
     }
     #[cfg(target_os = "android")]
     {
-        // The app's private files directory; matches `identifier` in Dioxus.toml.
-        PathBuf::from("/data/data/com.larder.app/files")
+        // The app's private files directory. The fixed path is where it is
+        // for the phone's main user; it matches `identifier` in Dioxus.toml.
+        crate::android::files_dir()
+            .unwrap_or_else(|| PathBuf::from("/data/data/com.larder.app/files"))
     }
     #[cfg(not(target_os = "android"))]
     {

@@ -5,5 +5,9 @@
     <!-- No cloud or adb backup of the app's files: they hold the household's
          data and the session token. (A copy would be unreadable anyway: the
          database key's own key stays in this phone's Keystore.) -->
-    <application android:allowBackup="false" />
+    <!-- allowBackup does not cover the phone-to-phone transfer of Android 12
+         and later; the extraction rules do. -->
+    <application
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/larder_data_extraction_rules" />
 </manifest>
