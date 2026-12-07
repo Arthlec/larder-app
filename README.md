@@ -71,7 +71,7 @@ Needs the system WebView. On Arch Linux: `sudo pacman -S webkit2gtk-4.1 xdotool`
 cargo run -p larder
 ```
 
-Data is stored encrypted in `~/.local/share/larder/larder.db` (override with `LARDER_DATA_DIR`). The key is in the system keychain (GNOME Keyring or KWallet on Linux), under "larder"; without one, in `~/.config/larder/db.key` (override with `LARDER_KEY_FILE`). A database from before encryption cannot be read: it is set aside as `larder.db.unreadable` and the app starts empty.
+Data is stored encrypted in `~/.local/share/larder/larder.db` (override with `LARDER_DATA_DIR`). The key is in the system keychain (GNOME Keyring or KWallet on Linux), under "larder"; without one, in `~/.config/larder/db.key` (override with `LARDER_KEY_FILE`). A database from before encryption cannot be read: it is set aside as `larder.db.unreadable-<time>` and the app starts empty. If the keychain cannot be reached while a database exists, the app stops with a message and changes nothing.
 
 To sync, start [`larder-server`](https://github.com/Arthlec/larder-server), then in **Settings → Household sync** enter `https://<address>:8080`. The app shows the server's certificate fingerprint: compare it with the one the server printed at start-up before tapping **Trust and continue**.
 

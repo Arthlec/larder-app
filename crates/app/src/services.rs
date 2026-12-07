@@ -24,8 +24,9 @@ pub struct Services {
 
 impl Services {
     pub fn build() -> AppResult<Self> {
-        let key = key_store().load_or_create()?;
-        let (db, opened) = Database::open_or_set_aside(&data_dir().join("larder.db"), &key)?;
+        let database = data_dir().join("larder.db");
+        let key = key_store(&database).load_or_create()?;
+        let (db, opened) = Database::open_or_set_aside(&database, &key)?;
         let startup_notice = match opened {
             Opened::Normally => None,
             Opened::SetAside(_) => Some(
@@ -75,14 +76,15 @@ impl Services {
 }
 
 /// Where the database key is kept: the Android Keystore, or the OS keychain.
-fn key_store() -> Box<dyn DatabaseKeyStore> {
+fn key_store(database: &std::path::Path) -> Box<dyn DatabaseKeyStore> {
     #[cfg(target_os = "android")]
     {
+        let _ = database;
         Box::new(crate::android::AndroidKeyStore)
     }
     #[cfg(not(target_os = "android"))]
     {
-        larder_infrastructure::db_key::default_key_store()
+        larder_infrastructure::db_key::default_key_store(database)
     }
 }
 

@@ -227,8 +227,9 @@ fn an_unreadable_file_is_set_aside_and_replaced() {
         .unwrap();
     let new_key = DatabaseKey::generate().unwrap();
     let (db, opened) = Database::open_or_set_aside(&path, &new_key).unwrap();
-    let aside = path.with_extension("db.unreadable");
-    assert_eq!(opened, Opened::SetAside(aside.clone()));
+    let Opened::SetAside(aside) = opened else {
+        panic!("the unreadable file was not set aside");
+    };
     assert!(db.pantry().list().unwrap().is_empty());
     // The old file is kept, still readable with its own key.
     drop(db);
@@ -246,6 +247,30 @@ fn an_unreadable_file_is_set_aside_and_replaced() {
         Database::open_or_set_aside(&path, &new_key).unwrap().1,
         Opened::Normally
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_file_set_aside_earlier_is_never_replaced() {
+    let (dir, path) = temp_db_path();
+    let mut set_aside = Vec::new();
+    for _ in 0..2 {
+        // Each start has another key than the file was written with.
+        let (db, opened) =
+            Database::open_or_set_aside(&path, &DatabaseKey::generate().unwrap()).unwrap();
+        drop(db);
+        let (db, opened_again) =
+            Database::open_or_set_aside(&path, &DatabaseKey::generate().unwrap()).unwrap();
+        drop(db);
+        assert_eq!(opened, Opened::Normally);
+        let Opened::SetAside(aside) = opened_again else {
+            panic!("the unreadable file was not set aside");
+        };
+        set_aside.push(aside);
+        std::fs::remove_file(&path).unwrap();
+    }
+    assert_ne!(set_aside[0], set_aside[1]);
+    assert!(set_aside.iter().all(|aside| aside.exists()));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

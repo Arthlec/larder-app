@@ -111,6 +111,24 @@ pub enum Opened {
     SetAside(PathBuf),
 }
 
+/// `larder.db.unreadable-<unix seconds>`, with a counter when taken: a file
+/// set aside earlier is never replaced, it may be the only copy of the data.
+fn free_aside_path(path: &Path) -> PathBuf {
+    let seconds = (system_now_ms() / 1000).to_string();
+    let mut suffix = seconds.clone();
+    let mut attempt = 1;
+    loop {
+        let mut aside = path.as_os_str().to_owned();
+        aside.push(format!(".unreadable-{suffix}"));
+        let aside = PathBuf::from(aside);
+        if !aside.exists() {
+            return aside;
+        }
+        attempt += 1;
+        suffix = format!("{seconds}-{attempt}");
+    }
+}
+
 impl Database {
     /// Opens (creating if needed) the encrypted database file.
     pub fn open(path: &Path, key: &DatabaseKey) -> AppResult<Self> {
@@ -131,7 +149,7 @@ impl Database {
             Ok(db) => Ok((db, Opened::Normally)),
             Err(Failed(e)) => Err(e),
             Err(Unreadable) => {
-                let aside = path.with_extension("db.unreadable");
+                let aside = free_aside_path(path);
                 std::fs::rename(path, &aside).map_err(storage)?;
                 for suffix in ["-wal", "-shm", "-journal"] {
                     let mut extra = path.as_os_str().to_owned();

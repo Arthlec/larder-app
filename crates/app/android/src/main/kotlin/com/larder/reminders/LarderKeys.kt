@@ -3,11 +3,13 @@ package com.larder.reminders
 import android.app.Activity
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import java.security.KeyStore
 import java.security.SecureRandom
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -25,7 +27,14 @@ import javax.crypto.spec.GCMParameterSpec
 class LarderKeys(activity: Activity) {
     private val context = activity.applicationContext
 
-    /** The database key as 64 hex characters, or "" if the Keystore failed. */
+    /**
+     * The database key as 64 hex characters, or "" if the Keystore failed.
+     *
+     * A failure changes nothing: the stored key is replaced only when it is
+     * certain that it can never be read again (see [load]). Replacing it on
+     * any error would make the database unreadable for good after a Keystore
+     * that was merely not ready.
+     */
     fun databaseKey(): String =
         try {
             load() ?: create()
@@ -36,29 +45,40 @@ class LarderKeys(activity: Activity) {
 
     private fun prefs() = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    /** The stored key, or null if there is none or it cannot be unwrapped. */
+    /**
+     * The stored key, or null when there is none or it is lost for good: the
+     * app's files were restored on another device, or the Keystore was reset.
+     * A new key is then made and Rust sets the unreadable database aside.
+     *
+     * Any other failure is thrown, so nothing is replaced.
+     */
     private fun load(): String? {
         val iv = prefs().getString(KEY_IV, null) ?: return null
         val wrapped = prefs().getString(KEY_WRAPPED, null) ?: return null
+        val wrappingKey = keystoreKey()
+        if (wrappingKey == null) {
+            Log.w(TAG, "the Keystore no longer holds the wrapping key, making a new database key")
+            return null
+        }
         return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(
                 Cipher.DECRYPT_MODE,
-                keystoreKey() ?: return null,
+                wrappingKey,
                 GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)),
             )
             hex(cipher.doFinal(Base64.decode(wrapped, Base64.NO_WRAP)))
-        } catch (e: Exception) {
-            // Restored from another device, or the Keystore was reset. A new
-            // key is made; Rust then sets the unreadable database aside.
-            Log.w(TAG, "stored database key unusable, making a new one", e)
+        } catch (e: AEADBadTagException) {
+            Log.w(TAG, "the stored database key belongs to another wrapping key, making a new one", e)
+            null
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            Log.w(TAG, "the wrapping key was invalidated, making a new database key", e)
             null
         }
     }
 
     private fun create(): String {
-        val keystore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        keystore.deleteEntry(ALIAS)
+        // Generating under the same alias replaces the Keystore entry.
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         generator.init(
             KeyGenParameterSpec.Builder(
@@ -78,10 +98,15 @@ class LarderKeys(activity: Activity) {
         val wrapped = cipher.doFinal(databaseKey)
         // commit(), not apply(): the key must be on disk before the database
         // is encrypted with it.
-        prefs().edit()
+        val saved = prefs().edit()
+            // What was stored before is kept, for a recovery by hand.
+            .putString(KEY_IV_PREVIOUS, prefs().getString(KEY_IV, null))
+            .putString(KEY_WRAPPED_PREVIOUS, prefs().getString(KEY_WRAPPED, null))
             .putString(KEY_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .putString(KEY_WRAPPED, Base64.encodeToString(wrapped, Base64.NO_WRAP))
             .commit()
+        // A key that is not on disk must not encrypt anything.
+        check(saved) { "the database key could not be saved" }
         return hex(databaseKey)
     }
 
@@ -100,5 +125,7 @@ class LarderKeys(activity: Activity) {
         const val PREFS = "larder_keys"
         const val KEY_IV = "db_key_iv"
         const val KEY_WRAPPED = "db_key_wrapped"
+        const val KEY_IV_PREVIOUS = "db_key_iv_previous"
+        const val KEY_WRAPPED_PREVIOUS = "db_key_wrapped_previous"
     }
 }

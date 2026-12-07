@@ -124,6 +124,8 @@ The 256-bit database key is random and is never derived from a password: the use
 
 Backups are turned off in the Android manifest (`allowBackup="false"`), so the files do not go to cloud or `adb` backups at all.
 
-**If the key is lost** (data restored on another phone, Keystore reset, a database from before encryption), the unreadable file is renamed `larder.db.unreadable`, the app starts empty and says so. Anything shared with the household comes back by signing in again; what was only on this device is lost.
+**If the key is lost** (data restored on another phone, Keystore reset, a database from before encryption), the unreadable file is renamed `larder.db.unreadable-<time>` (an earlier one is never replaced), the app starts empty and says so. Anything shared with the household comes back by signing in again; what was only on this device is lost.
+
+**A key store that fails is not a lost key.** A keychain that is locked, or an Android Keystore that is not ready, would otherwise look the same as a lost key and get the database set aside for nothing. So a new key is made only when the old one is certainly gone: on Android when the Keystore no longer holds the wrapping key or it no longer fits the stored key, on desktop when no database exists yet. In every other case the app stops with a message and changes nothing.
 
 **Rejected.** A password typed at each start (safer against someone holding the unlocked phone, but nobody wants that for a shopping list); the key in the same directory as the database on Android (would protect nothing).
