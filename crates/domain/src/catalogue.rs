@@ -139,6 +139,10 @@ fn singular(word: &str) -> String {
     if w.len() <= 3 {
         return w.to_string();
     }
+    // Not "chilly": the singular keeps its i.
+    if let "chillies" | "chilies" = w {
+        return w[..w.len() - 2].to_string();
+    }
     if let Some(stem) = w.strip_suffix("ies") {
         return format!("{stem}y");
     }
@@ -156,15 +160,64 @@ fn singular(word: &str) -> String {
     w.to_string()
 }
 
-/// Lowercases, strips punctuation, digits and descriptor words, and
-/// singularises: `"2 large Tomatoes, chopped"` becomes `["tomato"]`.
+/// Plurals that name another ingredient than their singular: "pepper" is
+/// the spice, "peppers" are the vegetable.
+const PLURAL_MEANS: &[(&str, &str)] = &[("peppers", "capsicum")];
+
+/// Descriptors that are also an ingredient when nothing else is named:
+/// "garlic clove" is garlic, "cloves" alone are the spice.
+const ALSO_INGREDIENTS: &[&str] = &["clove"];
+
+/// The unaccented letters of `c`, so "Gruyère" and "gruyere" compare equal.
+fn unaccented(c: char) -> &'static str {
+    match c {
+        'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' => "a",
+        'ç' => "c",
+        'è' | 'é' | 'ê' | 'ë' => "e",
+        'ì' | 'í' | 'î' | 'ï' => "i",
+        'ñ' => "n",
+        'ò' | 'ó' | 'ô' | 'ö' | 'õ' => "o",
+        'ù' | 'ú' | 'û' | 'ü' => "u",
+        'œ' => "oe",
+        'æ' => "ae",
+        _ => "",
+    }
+}
+
+/// Lowercases, removes accents, strips punctuation, digits and descriptor
+/// words, and singularises: `"2 large Tomatoes, chopped"` becomes
+/// `["tomato"]`.
 fn tokens(raw: &str) -> Vec<String> {
-    raw.to_lowercase()
+    let mut plain = String::with_capacity(raw.len());
+    for c in raw.to_lowercase().chars() {
+        match unaccented(c) {
+            "" => plain.push(c),
+            letters => plain.push_str(letters),
+        }
+    }
+    let words: Vec<String> = plain
         .split(|c: char| !c.is_alphabetic())
         .filter(|t| !t.is_empty())
-        .map(singular)
+        .map(
+            |t| match PLURAL_MEANS.iter().find(|(plural, _)| *plural == t) {
+                Some((_, meaning)) => meaning.to_string(),
+                None => singular(t),
+            },
+        )
+        .collect();
+    let named: Vec<String> = words
+        .iter()
         .filter(|t| !DESCRIPTORS.contains(&t.as_str()))
-        .collect()
+        .cloned()
+        .collect();
+    if named.is_empty() {
+        return words
+            .into_iter()
+            .filter(|t| ALSO_INGREDIENTS.contains(&t.as_str()))
+            .take(1)
+            .collect();
+    }
+    named
 }
 
 pub fn normalise(raw: &str) -> String {
@@ -300,14 +353,14 @@ const DATA: &[Row] = &[
     ("bell pepper", &["red pepper", "green pepper", "yellow pepper", "capsicum", "pepper bell"], Vegetable, &[]),
     ("chilli", &["chili", "chile", "red chilli", "green chilli", "jalapeno", "chilli pepper"], Vegetable, &[]),
     ("courgette", &["zucchini"], Vegetable, &[]),
-    ("aubergine", &["eggplant"], Vegetable, &[]),
+    ("aubergine", &["eggplant", "egg plant"], Vegetable, &[]),
     ("cucumber", &[], Vegetable, &[]),
     ("lettuce", &["salad", "romaine", "iceberg", "salad leaves", "lamb's lettuce"], Vegetable, &[]),
     ("spinach", &["baby spinach"], Vegetable, &[]),
     ("kale", &[], Vegetable, &[]),
     ("cabbage", &["red cabbage", "white cabbage", "savoy cabbage"], Vegetable, &[]),
     ("broccoli", &[], Vegetable, &[]),
-    ("cauliflower", &[], Vegetable, &[]),
+    ("cauliflower", &["cauliflower steak"], Vegetable, &[]),
     ("leek", &[], Vegetable, &[]),
     ("celery", &[], Vegetable, &[]),
     ("mushroom", &["button mushroom", "chestnut mushroom", "portobello", "oyster mushroom"], Vegetable, &[]),
@@ -365,8 +418,8 @@ const DATA: &[Row] = &[
     ("gelatine", &["gelatin"], Meat, &[]),
     ("lard", &["suet", "dripping"], Meat, &[]),
     // Fish & shellfish
-    ("salmon", &["smoked salmon"], Fish, &[]),
-    ("tuna", &["canned tuna", "tinned tuna"], Fish, &[]),
+    ("salmon", &["smoked salmon", "salmon steak"], Fish, &[]),
+    ("tuna", &["canned tuna", "tinned tuna", "tuna steak"], Fish, &[]),
     ("cod", &[], Fish, &[]),
     ("white fish", &["haddock", "pollock", "hake", "sea bass", "tilapia", "fish"], Fish, &[]),
     ("mackerel", &[], Fish, &[]),
@@ -456,6 +509,7 @@ const DATA: &[Row] = &[
     ("curry powder", &["curry paste", "garam masala"], Condiment, &[]),
     ("chilli powder", &["chilli flake", "cayenne", "cayenne pepper"], Condiment, &[]),
     ("cinnamon", &[], Condiment, &[]),
+    ("clove", &[], Condiment, &[]),
     ("nutmeg", &[], Condiment, &[]),
     ("oregano", &["mixed herb", "italian seasoning", "herbes de provence"], Condiment, &[]),
     ("bay leaf", &["bay"], Condiment, &[]),
@@ -490,6 +544,32 @@ mod tests {
         assert_eq!(normalise("Radishes"), "radish");
         assert_eq!(normalise("Couscous"), "couscous");
         assert_eq!(normalise("glass"), "glass");
+    }
+
+    #[test]
+    fn names_as_people_and_providers_write_them() {
+        let c = cat();
+        let cases = [
+            ("Dried Red Chillies", "chilli"),
+            ("Birds-eye Chillies", "chilli"),
+            ("Blueberries", "blueberry"),
+            ("Gruyère", "cheese"),
+            ("crème fraîche", "cream"),
+            ("Jalapeño", "chilli"),
+            ("Egg Plants", "aubergine"),
+            ("tuna steak", "tuna"),
+            ("steak", "beef"),
+            ("Peppers", "bell pepper"),
+            ("Mixed peppers", "bell pepper"),
+            ("black pepper", "pepper"),
+            ("pepper", "pepper"),
+            ("Cloves", "clove"),
+            ("2 garlic cloves", "garlic"),
+            ("Mixed Spice", "mixed spice"),
+        ];
+        for (written, key) in cases {
+            assert_eq!(c.key(written).as_str(), key, "{written}");
+        }
     }
 
     #[test]
