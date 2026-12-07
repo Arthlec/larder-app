@@ -21,8 +21,8 @@ This is the app. Household sharing needs the companion server, [`larder-server`]
 
 | Part | State |
 |---|---|
-| Domain, use cases, storage, recipe providers, sync client | Done, covered by 198 automated tests |
-| Sync against a real server | Verified end to end with two simulated devices, over HTTPS with the certificate pinned: wrong and missing pins are refused, sign-out ends the session on the server |
+| Domain, use cases, storage, recipe providers, sync client | Done, covered by 228 automated tests |
+| Sync against a real server | Verified end to end with two simulated devices, over HTTPS with the certificate pinned: wrong and missing pins are refused, sign-out ends the session on the server, a device with its clock an hour behind ends with the same data as the others |
 | Database encryption | Verified on desktop: the file has no readable header or content, a wrong key is refused, an unreadable file is set aside. On Android, the Keystore code builds but **has never run** (see the checklist under [Android](#android)) |
 | TheMealDB provider | Verified against the live API |
 | Spoonacular provider | Written from the API documentation, tested with hand-written responses only: not yet tried with a real key |
@@ -122,6 +122,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit and [doc
 - Sync resolves conflicts by "last write wins" using each device's clock. A device with a badly wrong clock can win or lose conflicts it should not; every device still ends with the same data.
 - Items written by a newer version of the app that this one cannot read are left aside (the app says how many). After updating the app, sign out and in again to fetch them.
 - Deleted items are kept as hidden markers for sync and never purged.
+- On Android the daily reminder is scheduled every 24 hours from 09:00, so it moves by an hour when the clocks change, until the app is opened again.
 - Signing out leaves the data on the device; the next account signed in on it sends that data to its own household.
 - The server's certificate is trusted on first use: the fingerprint check at the first sign-in is what protects against someone intercepting the connection. Skipping it defeats the protection.
 - Losing the database key (restoring the app's files on another phone, resetting the Android Keystore) makes local data unreadable. What was shared with the household comes back by signing in again.

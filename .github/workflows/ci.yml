@@ -23,9 +23,9 @@ jobs:
       # no WebView system libraries. SQLCipher and its OpenSSL cipher code
       # are compiled from source (needs perl, which the runner has).
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace --no-default-features
+        run: cargo test --workspace --no-default-features --locked
 
   # Lints the Android-only code (JNI bridge to the Kotlin plugin), and
   # cross-compiles SQLCipher and OpenSSL for the phone.
@@ -47,5 +47,5 @@ jobs:
           export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
           # OpenSSL's build looks for the NDK tools on PATH.
           export PATH="$NDK_BIN:$PATH"
-          cargo clippy -p larder --no-default-features --features mobile \
+          cargo clippy -p larder --no-default-features --features mobile --locked \
             --target aarch64-linux-android -- -D warnings
