@@ -22,6 +22,32 @@ fn status_class(status: ExpiryStatus) -> &'static str {
     }
 }
 
+fn form_key(editing: &Option<PantryItem>) -> String {
+    match editing {
+        Some(item) => item.id.to_string(),
+        None => "new".to_string(),
+    }
+}
+
+/// "Use one" only means something for what is counted, not weighed: one
+/// tap would otherwise empty "Rice, 1 kg".
+fn counted(unit: Unit) -> bool {
+    matches!(unit, Unit::Piece | Unit::Pack)
+}
+
+/// The place typed in the form. Built-in places match whatever the case,
+/// so "fridge" is the fridge and not a second place of that name.
+fn place(label: &str) -> StorageLocation {
+    let typed = label.trim();
+    ["Fridge", "Freezer", "Pantry"]
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(typed))
+        .map_or_else(
+            || StorageLocation::from_label(typed),
+            StorageLocation::from_label,
+        )
+}
+
 #[component]
 pub fn PantryScreen() -> Element {
     let mut grouping = use_signal(|| Grouping::Location);
@@ -54,8 +80,15 @@ pub fn PantryScreen() -> Element {
             button { class: "primary", onclick: move |_| form.set(Some(None)), "+ Add" }
         }
 
-        if let Some(editing) = form() {
-            ItemForm { editing, on_close: move |_| form.set(None) }
+        // A keyed list of one: opening the form on another item builds a
+        // new form. Without the key the fields would keep the first item's
+        // values and Save would write them onto the second.
+        for editing in form() {
+            ItemForm {
+                key: "{form_key(&editing)}",
+                editing,
+                on_close: move |_| form.set(None),
+            }
         }
 
         if !urgent.is_empty() {
@@ -119,14 +152,16 @@ fn ItemRow(item: PantryItem, status: ExpiryStatus, on_edit: EventHandler<PantryI
             } else if let Some(date) = item.expires_on {
                 span { class: "pill", "{date}" }
             }
-            button {
-                class: "ghost",
-                title: "Use one",
-                onclick: move |_| {
-                    run(svc().pantry.consume(id, 1.0));
-                    sync_in_background(false);
-                },
-                "−1"
+            if counted(item.unit) {
+                button {
+                    class: "ghost",
+                    title: "Use one",
+                    onclick: move |_| {
+                        run(svc().pantry.consume(id, 1.0));
+                        sync_in_background(false);
+                    },
+                    "−1"
+                }
             }
         }
     }
@@ -261,7 +296,7 @@ fn ItemForm(editing: Option<PantryItem>, on_close: EventHandler<()>) -> Element 
                                 }
                             },
                         };
-                        let place = StorageLocation::from_label(&location());
+                        let place = place(&location());
                         let saved = match &existing {
                             Some(item) => run(svc().pantry.update(&PantryItem {
                                 name: name().trim().to_string(),
