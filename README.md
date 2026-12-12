@@ -27,7 +27,7 @@ This is the app. Household sharing needs the companion server, [`larder-server`]
 | TheMealDB provider | Verified against the live API |
 | Spoonacular provider | Written from the API documentation, tested with hand-written responses only: not yet tried with a real key |
 | UI on desktop | Runs. Every screen was checked visually with demo data; buttons and forms have not been clicked through yet |
-| Android build | A debug APK builds and installs on an Android 14 emulator (`dx build --android`, needs JDK 21: Gradle rejects newer Java). **It has never been seen running**: the emulator was killed for lack of memory on the 8 GB development machine each time the app was launched, before a screen could be captured |
+| Android build | A debug APK builds and installs on an Android 14 emulator (`dx build --android`, needs JDK 21: Gradle rejects newer Java). **It has never been seen running**: the emulator was killed for lack of memory on the 8 GB development machine each time the app was launched, before a screen could be captured. A signed release APK (arm64) also builds on macOS with `scripts/android-release.sh` and is published as a GitHub pre-release; it has not been run either |
 | Notifications on desktop | Verified: shown at start-up, once a day |
 | Notifications on Android | Written and built: the Kotlin compiles, the APK contains the classes and the merged manifest has the notification permission and WorkManager. **Never run on a device** (see the checklist under [Android](#android)) |
 | Notifications on iOS | Not implemented; the in-app "Use soon" list and tab badge work everywhere |
@@ -80,7 +80,7 @@ To sync, start [`larder-server`](https://github.com/Arthlec/larder-server), then
 A debug APK builds with these steps; it has not been run on a device yet:
 
 ```sh
-cargo install dioxus-cli
+cargo install dioxus-cli --version 0.7.10 --locked   # the version src/android.rs works around
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 # Install the Android SDK and NDK, then set ANDROID_HOME and ANDROID_NDK_HOME
 cd crates/app
@@ -88,6 +88,20 @@ JAVA_HOME=/path/to/jdk-21 dx build --android --target aarch64-linux-android
 ```
 
 The Kotlin part of the app (expiry reminders, database key) is in `crates/app/android/`; `dx` bundles it automatically. Building also compiles SQLCipher and OpenSSL's cipher code for the phone, which needs `perl` and `make`.
+
+#### Release APK
+
+```sh
+scripts/android-release.sh
+```
+
+builds a signed release APK for arm64 phones into `dist/larder-<version>.apk`, the file attached to each [GitHub release](https://github.com/Arthlec/larder-app/releases). On macOS with Homebrew the toolchain above installs with `brew install openjdk@21`, `brew install --cask android-commandlinetools` and `sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;29.0.14206865"`; the script finds them there (override with `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_NDK_HOME`).
+
+It signs with the keystore `~/.android/larder-release.jks` (override with `LARDER_KEYSTORE`), key alias `larder`, whose password is in the macOS Keychain under `larder-android-keystore`. **Keep a backup of the keystore and its password**: a phone installs an update only if it is signed with the same key, so without them updating means uninstalling, which deletes whatever the phone had not synced to a household server.
+
+For each update, first raise `version` in the root `Cargo.toml`. It becomes the version name the phone shows. The version code stays 1: dx 0.7.10's Gradle template fixes it. Android refuses only a lower version code, so an update still installs over the previous version.
+
+To install a release, open its page on the phone, download the APK and allow the browser to install unknown apps when Android asks.
 
 Things to check on the first run on a phone:
 
