@@ -43,7 +43,9 @@ LARDER_START_TAB=shopping|recipes|saved|settings cargo run -p larder   # open on
 
 `LARDER_KEY_FILE` forces a file-based database key instead of the OS keychain.
 
-Android: `cd crates/app && JAVA_HOME=/path/to/jdk-21 dx build --android --target aarch64-linux-android` (needs dioxus-cli, the Android SDK and NDK, and JDK 21, because Gradle rejects newer Java). The APK has never been run on a device.
+Android: `cd crates/app && JAVA_HOME=/path/to/jdk-21 dx build --android --target aarch64-linux-android` (needs dioxus-cli 0.7.10, the Android SDK and NDK, and JDK 21, because Gradle rejects newer Java). The APK has never been run on a device.
+
+Signed release APK for a GitHub release: `scripts/android-release.sh` (macOS only, because it reads the keystore password from the Keychain). It writes `dist/larder-<version>.apk`. See README → Release APK for the signing key, which must never change.
 
 ## Architecture
 
