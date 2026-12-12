@@ -2893,7 +2893,7 @@ dependencies = [
 
 [[package]]
 name = "larder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dioxus",
@@ -2914,7 +2914,7 @@ dependencies = [
 
 [[package]]
 name = "larder-application"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2926,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "larder-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "larder-infrastructure"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",

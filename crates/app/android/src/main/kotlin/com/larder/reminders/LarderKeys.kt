@@ -7,6 +7,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import androidx.annotation.Keep
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.AEADBadTagException
@@ -23,7 +24,11 @@ import javax.crypto.spec.GCMParameterSpec
  * with a key that lives in the Android Keystore, which never lets it leave
  * the device (in secure hardware where the phone has it). A copy of the app's
  * files, from a backup or another phone, is therefore unreadable.
+ *
+ * `@Keep`: only Rust uses this class, through JNI, so without it the release
+ * build's code shrinker (R8) removes it and the app cannot start.
  */
+@Keep
 class LarderKeys(activity: Activity) {
     private val context = activity.applicationContext
 
