@@ -8,6 +8,8 @@
 # dx signs a release build only when Dioxus.toml has a [bundle.android]
 # table with the keystore and its passwords. The table is added for the
 # build and removed afterwards, so the password never stays in the file.
+# dx also copies the password into the Gradle file it generates, which is
+# deleted after the build for the same reason.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -25,9 +27,10 @@ password=$(security find-generic-password -s larder-android-keystore -w) || {
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -1)
 
 dioxus_toml="$root/crates/app/Dioxus.toml"
+generated_gradle="$root/target/dx/larder/release/android/app/app/build.gradle.kts"
 backup=$(mktemp)
 cp "$dioxus_toml" "$backup"
-trap 'cp "$backup" "$dioxus_toml"; rm -f "$backup"' EXIT
+trap 'cp "$backup" "$dioxus_toml"; rm -f "$backup" "$generated_gradle"' EXIT
 # dx 0.7.10 appends jks_file to the workspace root, even an absolute path.
 keystore_from_root=$(perl -MFile::Spec -e 'print File::Spec->abs2rel(@ARGV)' "$keystore" "$root")
 cat >>"$dioxus_toml" <<EOF
@@ -47,6 +50,15 @@ dx bundle --platform android --release --locked --package-types apk \
 
 apk=$(find "$bundle_dir" -name '*.apk' | head -1)
 [ -n "$apk" ] || { echo "dx produced no APK in $bundle_dir" >&2; exit 1; }
+
+# Rust creates these through JNI only. The release build's code shrinker
+# removes them unless they are marked @Keep, and the app then cannot start.
+classes=$("$build_tools/dexdump" "$apk" 2>/dev/null | grep "Class descriptor")
+for class in LarderKeys LarderReminders ReminderWorker; do
+    grep -q "Lcom/larder/reminders/$class;" <<<"$classes" ||
+        { echo "the APK lacks com.larder.reminders.$class" >&2; exit 1; }
+done
+
 mkdir -p "$root/dist"
 out="$root/dist/larder-$version.apk"
 cp "$apk" "$out"

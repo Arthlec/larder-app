@@ -23,13 +23,13 @@ This is the app. Household sharing needs the companion server, [`larder-server`]
 |---|---|
 | Domain, use cases, storage, recipe providers, sync client | Done, covered by automated tests |
 | Sync against a real server | Verified end to end with two simulated devices, over HTTPS with the certificate pinned: wrong and missing pins are refused, sign-out ends the session on the server, a device with its clock an hour behind ends with the same data as the others |
-| Database encryption | Verified on desktop: the file has no readable header or content, a wrong key is refused, an unreadable file is set aside. On Android, the Keystore code builds but **has never run** (see the checklist under [Android](#android)) |
+| Database encryption | Verified on desktop: the file has no readable header or content, a wrong key is refused, an unreadable file is set aside. On Android, verified on an Android 14 arm64 emulator with the 0.1.1 release APK: the key comes from the Keystore and the file has no readable header. Not yet tried on a real phone, whose Keystore is in secure hardware rather than software |
 | TheMealDB provider | Verified against the live API |
 | Spoonacular provider | Written from the API documentation, tested with hand-written responses only: not yet tried with a real key |
 | UI on desktop | Runs. Every screen was checked visually with demo data; buttons and forms have not been clicked through yet |
-| Android build | A debug APK builds and installs on an Android 14 emulator (`dx build --android`, needs JDK 21: Gradle rejects newer Java). **It has never been seen running**: the emulator was killed for lack of memory on the 8 GB development machine each time the app was launched, before a screen could be captured. A signed release APK (arm64) also builds on macOS with `scripts/android-release.sh` and is published as a GitHub pre-release; it has not been run either |
+| Android build | The signed release APK (arm64, `scripts/android-release.sh`, published as a GitHub pre-release) runs on an Android 14 arm64 emulator: the 0.1.1 APK passed the whole checklist under [Android](#android), including sync with a local server. 0.1.0 did not start on a phone, because the release build's code shrinker had removed the Kotlin classes Rust calls; they are now marked `@Keep` and the script checks they are in the APK. Not yet run on a real phone |
 | Notifications on desktop | Verified: shown at start-up, once a day |
-| Notifications on Android | Written and built: the Kotlin compiles, the APK contains the classes and the merged manifest has the notification permission and WorkManager. **Never run on a device** (see the checklist under [Android](#android)) |
+| Notifications on Android | Verified on an Android 14 emulator: the permission prompt, the reminder on launch (once a day), the daily WorkManager reminder with the app closed (forced, with the clock moved to the next day) and opening the app from it. How a real phone's battery saving delays the daily reminder is not yet known |
 | Notifications on iOS | Not implemented; the in-app "Use soon" list and tab badge work everywhere |
 
 ## Run it
@@ -77,7 +77,7 @@ To sync, start [`larder-server`](https://github.com/Arthlec/larder-server), then
 
 ### Android
 
-A debug APK builds with these steps; it has not been run on a device yet:
+A debug APK builds with these steps:
 
 ```sh
 cargo install dioxus-cli --version 0.7.10 --locked   # the version src/android.rs works around
@@ -87,7 +87,9 @@ cd crates/app
 JAVA_HOME=/path/to/jdk-21 dx build --android --target aarch64-linux-android
 ```
 
-The Kotlin part of the app (expiry reminders, database key) is in `crates/app/android/`; `dx` bundles it automatically. Building also compiles SQLCipher and OpenSSL's cipher code for the phone, which needs `perl` and `make`.
+The Kotlin part of the app (expiry reminders, database key) is in `crates/app/android/`; `dx` bundles it automatically. A Kotlin class that only Rust uses must be marked `@Keep`, or the release build's code shrinker removes it and the app cannot start. Building also compiles SQLCipher and OpenSSL's cipher code for the phone, which needs `perl` and `make`.
+
+To try an APK without a phone, an emulator works on an arm64 Mac: `sdkmanager "emulator" "system-images;android-34;google_apis;arm64-v8a"`, `avdmanager create avd -n larder-test -k "system-images;android-34;google_apis;arm64-v8a" -d pixel_7`, then `$ANDROID_HOME/emulator/emulator -avd larder-test` and `adb install dist/larder-<version>.apk`. The release APK is not debuggable, so `run-as` (checklist item 2) is refused; on this `google_apis` image, `adb root` gives access to `/data/data/com.larder.app/files/` instead.
 
 #### Release APK
 
@@ -160,7 +162,7 @@ Done:
 Next:
 
 - [ ] Click through every flow on desktop
-- [ ] Run the APK on a real phone (USB debugging) or on a machine with enough memory for the emulator, and go through the checklist under [Android](#android)
+- [ ] Run the APK on a real phone and go through the checklist under [Android](#android) (done on an emulator)
 - [ ] Expiry notifications on iOS
 - [ ] Choose the reminder time in Settings (fixed at 09:00 on Android)
 - [ ] Try the Spoonacular provider with a real key
