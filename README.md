@@ -21,7 +21,7 @@ This is the app. Household sharing needs the companion server, [`larder-server`]
 
 | Part | State |
 |---|---|
-| Domain, use cases, storage, recipe providers, sync client | Done, covered by 228 automated tests |
+| Domain, use cases, storage, recipe providers, sync client | Done, covered by automated tests |
 | Sync against a real server | Verified end to end with two simulated devices, over HTTPS with the certificate pinned: wrong and missing pins are refused, sign-out ends the session on the server, a device with its clock an hour behind ends with the same data as the others |
 | Database encryption | Verified on desktop: the file has no readable header or content, a wrong key is refused, an unreadable file is set aside. On Android, the Keystore code builds but **has never run** (see the checklist under [Android](#android)) |
 | TheMealDB provider | Verified against the live API |
